@@ -52,11 +52,9 @@ export function buildRunPlanSchema(availableToolNames: string[]): Record<string,
   const toolList = usable.length > 0 ? usable.join(", ") : "terminal, read_text, list_dir, batch_search, quick_outline, read_slices, apply_edits, run_checks";
   return {
     type: "object",
-    additionalProperties: false,
-    required: ["toolSummary", "steps"],
+    required: ["steps"],
     properties: {
       cwd: { type: "string", description: "Default working directory inherited by steps whose schema accepts cwd" },
-      toolSummary: { type: "string", description: "Brief 2-5 word summary of the plan" },
       maxSteps: { type: "integer", minimum: 1, maximum: HARD_MAX_STEPS, description: "Max steps allowed (default 8, hard cap 16)" },
       outputMode: { type: "string", enum: ["compact", "full"], description: "compact (default): last/failed/always steps; full: all executed steps" },
       steps: {
@@ -66,17 +64,15 @@ export function buildRunPlanSchema(availableToolNames: string[]): Record<string,
         description: `Ordered DAG steps. Available step tools: ${toolList}. Omit 'after' to chain after the previous step; omit 'guard' for default {ok:true}.`,
         items: {
           type: "object",
-          additionalProperties: false,
           required: ["id", "tool", "args"],
           properties: {
             id: { type: "string", pattern: "^[A-Za-z0-9_-]{1,24}$", description: "Unique step identifier" },
             tool: { type: "string", description: `Registered step tool name (${toolList})` },
             args: { type: "object", description: "Literal JSON arguments matching the target tool schema (no {{...}} templates)" },
-            after: { type: ["string", "null"], description: "Predecessor step ID (omit to chain after previous step; null for unconditional root)" },
+            after: { type: "string", description: "Predecessor step ID (omit to chain after previous step; use '__root__' for an unconditional root)" },
             deps: { type: "array", items: { type: "string" }, description: "Earlier step IDs that must already have executed" },
             guard: {
-              type: ["object", "null"],
-              additionalProperties: false,
+              type: "object",
               description: "Closed-set guard evaluated against the predecessor receipt. Default when omitted on a chained step: {ok:true}.",
               properties: {
                 ok: { type: "boolean" },
@@ -87,11 +83,10 @@ export function buildRunPlanSchema(availableToolNames: string[]): Record<string,
                 stderr_empty: { type: "boolean" },
                 json_equals: {
                   type: "object",
-                  additionalProperties: false,
-                  required: ["value"],
+                  required: ["expectedJson"],
                   properties: {
                     path: { type: "array", items: { type: "string" } },
-                    value: {},
+                    expectedJson: { type: "string", description: "JSON-encoded expected value (e.g. 'true', '3', '\"PASS\"')" },
                   },
                 },
               },
@@ -189,13 +184,13 @@ export async function executeRunPlan(
 
     let after: string | null;
     if (i === 0) {
-      if (rawStep.after !== undefined && rawStep.after !== null) {
-        return failInvalid(`step '${id}' (index 0): 'after' must be omitted or null`, input.steps.length);
+      if (rawStep.after !== undefined && rawStep.after !== null && rawStep.after !== "__root__") {
+        return failInvalid(`step '${id}' (index 0): 'after' must be omitted, null, or '__root__'`, input.steps.length);
       }
       after = null;
     } else if (rawStep.after === undefined) {
       after = normalized[i - 1].id;
-    } else if (rawStep.after === null) {
+    } else if (rawStep.after === null || rawStep.after === "__root__") {
       after = null;
     } else if (typeof rawStep.after === "string") {
       if (!declaredIds.has(rawStep.after)) {
@@ -203,7 +198,7 @@ export async function executeRunPlan(
       }
       after = rawStep.after;
     } else {
-      return failInvalid(`step '${id}': 'after' must be a step id string or null`, input.steps.length);
+      return failInvalid(`step '${id}': 'after' must be a step id string, '__root__', or null`, input.steps.length);
     }
 
     const deps: string[] = [];

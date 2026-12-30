@@ -39,6 +39,39 @@ test("bundled MCP facade bridges agy-fast (fff) + run_plan and exits cleanly", a
     const applyEdits = tools.find((t) => t.name === "apply_edits");
     assert.match(applyEdits?.description ?? "", /never wrap in input/i);
 
+    // Antigravity host schema hygiene: host appends `toolSummary` to top-level required.
+    const checkSchema = (node: unknown, ptr: string): void => {
+      if (!node || typeof node !== "object" || Array.isArray(node)) return;
+      const s = node as Record<string, unknown>;
+      if (s.type !== undefined) {
+        assert.equal(typeof s.type, "string", `${ptr}: type must be scalar string, not array`);
+      }
+      if (Array.isArray(s.required)) {
+        const req = s.required as string[];
+        assert.equal(new Set(req).size, req.length, `${ptr}: duplicate entries in required`);
+      }
+      if (s.properties && typeof s.properties === "object" && !Array.isArray(s.properties)) {
+        for (const [k, v] of Object.entries(s.properties as Record<string, unknown>)) {
+          assert.equal(typeof (v as Record<string, unknown>)?.type, "string", `${ptr}.properties.${k}: missing scalar type`);
+          checkSchema(v, `${ptr}.properties.${k}`);
+        }
+      }
+      if (s.items) checkSchema(s.items, `${ptr}.items`);
+    };
+
+    for (const t of tools) {
+      const schema = (t.inputSchema ?? {}) as Record<string, unknown>;
+      const topReq = Array.isArray(schema.required) ? (schema.required as string[]) : [];
+      const topProps = (schema.properties && typeof schema.properties === "object" ? schema.properties : {}) as Record<string, unknown>;
+      assert.equal(topReq.includes("toolSummary"), false, `${t.name}: must not declare toolSummary in required (host injects it)`);
+      assert.equal(Object.hasOwn(topProps, "toolSummary"), false, `${t.name}: must not declare toolSummary in properties (host injects it)`);
+      assert.notEqual(schema.additionalProperties, false, `${t.name}: top-level must not set additionalProperties: false`);
+      // Simulate host injection.
+      const hostMergedReq = [...topReq, "toolSummary"];
+      assert.equal(new Set(hostMergedReq).size, hostMergedReq.length, `${t.name}: duplicate required after host injects toolSummary`);
+      checkSchema(schema, t.name);
+    }
+
     // Live batch_search through agy-fast v0.4.1 with AGY_FAST_SEARCH_ENGINE=fff.
     const searchRes = (await client.callTool("batch_search", {
       cwd: REPO_ROOT,

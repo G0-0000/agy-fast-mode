@@ -46,6 +46,10 @@ test("guard json_equals nested path and mismatch", () => {
   const nonJson = localGuard({ json_equals: { value: "x" } }, failReceipt);
   assert.equal(nonJson.known, false);
   assert.equal(nonJson.eligible, false);
+
+  assert.equal(localGuard({ json_equals: { path: ["nested", "count"], expectedJson: "3" } }, okReceipt).eligible, true);
+  assert.equal(localGuard({ json_equals: { path: ["status"], expectedJson: '"FAIL"' } }, okReceipt).eligible, false);
+  assert.equal(localGuard({ json_equals: { path: ["status"], expectedJson: "{bad" } }, okReceipt).known, false);
 });
 
 test("guard fails closed on unknown keys and unreadable receipts", () => {

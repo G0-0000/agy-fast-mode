@@ -45,15 +45,30 @@ export function validateGuardSpec(guard: unknown): { ok: boolean; error?: string
     } else if (key === "stdout_equals") {
       if (typeof val !== "string") return { ok: false, error: "guard.stdout_equals must be a string" };
     } else if (key === "json_equals") {
-      if (!isPlainObject(val) || !Object.hasOwn(val, "value")) {
-        return { ok: false, error: "guard.json_equals must be an object with 'value' (and optional 'path': string[])" };
+      if (!isPlainObject(val)) {
+        return { ok: false, error: "guard.json_equals must be an object with 'expectedJson' or 'value' (and optional 'path': string[])" };
+      }
+      const hasVal = Object.hasOwn(val, "value");
+      const hasExpectedJson = Object.hasOwn(val, "expectedJson");
+      if (!hasVal && !hasExpectedJson) {
+        return { ok: false, error: "guard.json_equals must specify 'expectedJson' or 'value'" };
+      }
+      if (hasExpectedJson) {
+        if (typeof val.expectedJson !== "string") {
+          return { ok: false, error: "guard.json_equals.expectedJson must be a JSON string" };
+        }
+        try {
+          JSON.parse(val.expectedJson);
+        } catch {
+          return { ok: false, error: "guard.json_equals.expectedJson must be valid JSON" };
+        }
       }
       if (Object.hasOwn(val, "path")) {
         if (!Array.isArray(val.path) || val.path.some((seg) => typeof seg !== "string")) {
           return { ok: false, error: "guard.json_equals.path must be an array of strings" };
         }
       }
-      const extra = Object.keys(val).filter((k) => k !== "path" && k !== "value");
+      const extra = Object.keys(val).filter((k) => k !== "path" && k !== "value" && k !== "expectedJson");
       if (extra.length > 0) {
         return { ok: false, error: `guard.json_equals has unexpected key(s): ${extra.join(", ")}` };
       }
@@ -145,14 +160,22 @@ export function localGuard(guard: GuardSpec | unknown, receipt: UnifiedReceipt |
       if (!Object.hasOwn(receipt, "json") || receipt.json === undefined) {
         return { known: false, eligible: false, reason: "non_json_receipt" };
       }
-      const spec = expected as { path?: string[]; value: unknown };
+      const spec = expected as { path?: string[]; value?: unknown; expectedJson?: string };
+      let expectedVal: unknown = spec.value;
+      if (!Object.hasOwn(spec, "value") && typeof spec.expectedJson === "string") {
+        try {
+          expectedVal = JSON.parse(spec.expectedJson);
+        } catch {
+          return { known: false, eligible: false, reason: "invalid_expected_json" };
+        }
+      }
       const target = spec.path && spec.path.length > 0
         ? resolveJsonPath(receipt.json, spec.path)
         : { found: true, value: receipt.json };
       if (!target.found) {
         return { known: false, eligible: false, reason: `json_path_missing: ${spec.path?.join(".")}` };
       }
-      const matched = isDeepStrictEqual(target.value, spec.value);
+      const matched = isDeepStrictEqual(target.value, expectedVal);
       fields.json_equals = matched;
       if (!matched) {
         return { known: true, eligible: false, reason: "json_equals_false", fields };

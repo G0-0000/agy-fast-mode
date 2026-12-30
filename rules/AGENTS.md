@@ -13,9 +13,9 @@ Built-in `read_file` is locally allowlisted (0 cloud review, 46 KB / 800 lines);
 
 ## Call Hygiene (Strict)
 
-1. **Top-level fields only**: Never wrap arguments inside `{"input": {...}}`. Pass fields directly. In `apply_edits`, `overwrite` is a boolean (`true`/`false`), never a string.
-   - `apply_edits`: `{"cwd":"/abs","toolSummary":"Update config","edits":[{"path":"a.ts","hunks":[{"target":"v1","replacement":"v2"}]}]}`
-   - `run_plan`: `{"cwd":"/abs","toolSummary":"Build and test","steps":[{"id":"s1","tool":"terminal","args":{"command":"npm run build"}},{"id":"s2","tool":"terminal","args":{"command":"npm test"},"guard":{"return_code":0}}]}`
+1. **Top-level fields only**: Never wrap arguments inside `{"input": {...}}`. Pass fields directly (`toolSummary` is injected by Antigravity automatically). In `apply_edits`, `overwrite` is a boolean (`true`/`false`), never a string.
+   - `apply_edits`: `{"cwd":"/abs","edits":[{"path":"a.ts","hunks":[{"target":"v1","replacement":"v2"}]}]}`
+   - `run_plan`: `{"cwd":"/abs","steps":[{"id":"s1","tool":"terminal","args":{"command":"npm run build"}},{"id":"s2","tool":"terminal","args":{"command":"npm test"},"guard":{"return_code":0}}]}`
 2. **`run_plan` internal step tools**: `batch_search`, `quick_outline`, `read_slices`, `apply_edits`, `run_checks`, `terminal`, `read_text`, `list_dir` (plus any tools registered in `providers.json`). Omit `after` to chain after the previous step; omit `guard` for default `{ok:true}`. Guards are literal data (`ok`, `return_code`, `stdout_contains`, `stdout_not_contains`, `stdout_equals`, `stderr_empty`, `json_equals`) — no `{{...}}` templates.
 3. **One call per tool per turn**: Avoid 2 parallel calls to the same `agy-fast-mode` tool in one turn; pack queries/edits/commands/steps inside a single call.
 4. **Plan Mode**: Never call `apply_edits`, write-side `run_checks`, or `run_plan` steps using `apply_edits`/`terminal` in Plan Mode.

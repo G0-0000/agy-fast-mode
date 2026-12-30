@@ -32,7 +32,8 @@ export interface ToolSpec {
 
 export interface JsonEqualsGuard {
   path?: string[];
-  value: unknown;
+  value?: unknown;
+  expectedJson?: string;
 }
 
 export interface GuardSpec {
@@ -66,7 +67,7 @@ export interface PlanStep {
 
 export interface PlanInput {
   cwd?: string;
-  toolSummary: string;
+  toolSummary?: string;
   maxSteps?: number;
   outputMode?: "compact" | "full";
   steps: PlanStep[];
