@@ -1,0 +1,35 @@
+{
+  "mcpServers": {
+    "fast": {
+      "command": "node",
+      "args": [
+        "${PLUGIN_ROOT}/dist/mcp-server.mjs"
+      ],
+      "tools": {
+        "batch_search": {
+          "eager": true
+        },
+        "quick_outline": {
+          "eager": true
+        },
+        "read_slices": {
+          "eager": true
+        },
+        "apply_edits": {
+          "eager": true
+        },
+        "run_checks": {
+          "eager": true
+        },
+        "run_plan": {
+          "eager": true
+        }
+      },
+      "env": {
+        "AGY_FAST_SERVER_PATH": "/home/g0/.gemini/config/plugins/agy-fast/dist/mcp-server.mjs",
+        "AGY_FAST_SEARCH_ENGINE": "fff",
+        "AGY_FAST_FFF_MODULE": "/home/g0/.pi/agent/npm/node_modules/@ff-labs/fff-node/dist/index.js"
+      }
+    }
+  }
+}

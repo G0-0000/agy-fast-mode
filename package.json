@@ -1,0 +1,15 @@
+{
+  "name": "agy-fast-mode",
+  "version": "0.1.0",
+  "description": "Unified MCP facade over agy-fast with HarnessMM-style guarded DAG execution (run_plan) and pluggable tool providers.",
+  "type": "module",
+  "license": "Apache-2.0",
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "scripts": {
+    "build": "mkdir -p dist && bun build src/server.ts --target=node --outfile=dist/mcp-server.mjs",
+    "test": "node --test test/*.test.ts",
+    "install:prod": "node scripts/install.mjs"
+  }
+}
