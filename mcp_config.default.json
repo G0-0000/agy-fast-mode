@@ -25,11 +25,7 @@
           "eager": true
         }
       },
-      "env": {
-        "AGY_FAST_SERVER_PATH": "/home/g0/.gemini/config/plugins/agy-fast/dist/mcp-server.mjs",
-        "AGY_FAST_SEARCH_ENGINE": "fff",
-        "AGY_FAST_FFF_MODULE": "/home/g0/.pi/agent/npm/node_modules/@ff-labs/fff-node/dist/index.js"
-      }
+      "env": {}
     }
   }
 }

@@ -8,19 +8,27 @@ import { StdioMcpClient } from "../src/providers/mcp-client.ts";
 const REPO_ROOT = path.resolve(import.meta.dirname, "..");
 const BUNDLE = path.join(REPO_ROOT, "dist", "mcp-server.mjs");
 
-test("bundled MCP facade bridges agy-fast (fff) + run_plan and exits cleanly", async () => {
+test("bundled MCP facade bridges agy-fast + run_plan and exits cleanly", async () => {
   assert.equal(existsSync(BUNDLE), true, `Missing bundle ${BUNDLE}; run npm run build first`);
   const cacheDir = mkdtempSync(path.join(os.tmpdir(), "afm-e2e-cache-"));
+  const geminiHome = (process.env.GEMINI_HOME ?? "").trim() || path.join(os.homedir(), ".gemini");
+  const serverPath = (process.env.AGY_FAST_SERVER_PATH ?? "").trim() ||
+    path.join(geminiHome, "config", "plugins", "agy-fast", "dist", "mcp-server.mjs");
+  const defaultFffModule = path.join(os.homedir(), ".pi", "agent", "npm", "node_modules", "@ff-labs", "fff-node", "dist", "index.js");
+  const fffModule = (process.env.AGY_FAST_FFF_MODULE ?? "").trim() || (existsSync(defaultFffModule) ? defaultFffModule : "");
+  const env: NodeJS.ProcessEnv = {
+    AGY_FAST_MODE_CACHE_DIR: cacheDir,
+    AGY_FAST_SERVER_PATH: serverPath,
+  };
+  if (fffModule) {
+    env.AGY_FAST_SEARCH_ENGINE = process.env.AGY_FAST_SEARCH_ENGINE || "fff";
+    env.AGY_FAST_FFF_MODULE = fffModule;
+  }
   const client = new StdioMcpClient({
     name: "e2e",
     command: process.execPath,
     args: [BUNDLE],
-    env: {
-      AGY_FAST_MODE_CACHE_DIR: cacheDir,
-      AGY_FAST_SERVER_PATH: "/home/g0/.gemini/config/plugins/agy-fast/dist/mcp-server.mjs",
-      AGY_FAST_SEARCH_ENGINE: "fff",
-      AGY_FAST_FFF_MODULE: "/home/g0/.pi/agent/npm/node_modules/@ff-labs/fff-node/dist/index.js",
-    },
+    env,
     callTimeoutMs: 30_000,
   });
 

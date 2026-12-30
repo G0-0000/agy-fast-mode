@@ -1,9 +1,27 @@
 {
   "name": "agy-fast-mode",
   "version": "0.1.0",
-  "description": "Unified MCP facade over agy-fast with HarnessMM-style guarded DAG execution (run_plan) and pluggable tool providers.",
+  "description": "Unified Antigravity MCP facade over agy-fast with HarnessMM-style guarded DAG execution (run_plan), codemode-ready provider registry, and single-namespace routing.",
   "type": "module",
   "license": "Apache-2.0",
+  "homepage": "https://github.com/G0-0000/agy-fast-mode#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/G0-0000/agy-fast-mode.git"
+  },
+  "keywords": [
+    "antigravity",
+    "agy-fast",
+    "harnessmm",
+    "codemode",
+    "mcp",
+    "mcp-server",
+    "agent-harness",
+    "dag",
+    "token-efficiency",
+    "batch",
+    "ai-agent"
+  ],
   "engines": {
     "node": ">=22.19.0"
   },

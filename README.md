@@ -1,28 +1,46 @@
 # agy-fast-mode
 
-Unified Antigravity MCP facade over `agy-fast` with a HarnessMM-inspired deterministic guarded DAG executor (`run_plan`) and pluggable tool providers (`providers.json`).
+Unified Antigravity MCP facade over [`agy-fast`](https://github.com/INK-Q/agy-fast) with a [HarnessMM](https://github.com/YuhuaJiang2002/HarnessMM)-inspired deterministic guarded DAG executor (`run_plan`), a codemode-ready pluggable provider registry (`providers.json`), and single-namespace routing.
+
+## Why
+
+- **Single MCP namespace (`mcp_agy-fast-mode_fast_*`)**: Bridges `agy-fast`'s 5 eager tools (`batch_search`, `quick_outline`, `read_slices`, `apply_edits`, `run_checks`) alongside `run_plan` without tool-selection competition across two plugins.
+- **HarnessMM-style guarded DAG (`run_plan`)**: Runs dependent multi-step workflows (e.g. `apply_edits -> terminal(build) -> terminal(test)` or conditional branches) inside one MCP call using deterministic closed-set guards (`ok`, `return_code`, `stdout_contains`, `stdout_not_contains`, `stdout_equals`, `stderr_empty`, `json_equals`). Fails closed on unreadable evidence or ambiguous branches.
+- **Extensible provider registry (`providers.json`)**: Add future local or external MCP stdio servers (including `codemode`/QuickJS sandboxes) as `plan_only` or `eager` tools without bloating top-level tool prompts.
+- **Antigravity schema hygiene**: Advertises single scalar JSON Schema types and omits `toolSummary` from `required` so Antigravity's automatic host injection never produces duplicate entries.
 
 ## Layout
 
-- Working repo: `/home/g0/agy-fast-mode`
+- Working repo: `<repo-root>` (`agy-fast-mode`)
 - Production plugin dir: `~/.gemini/config/plugins/agy-fast-mode`
 - Cache / spills / ledger: `~/.gemini/cache/agy-fast-mode`
-- Reference: `/home/g0/src/pi-harnessmm`
+- Backend dependency: `~/.gemini/config/plugins/agy-fast/dist/mcp-server.mjs` (override via `AGY_FAST_SERVER_PATH`)
 
 ## Exposed Tools (`mcp_agy-fast-mode_fast_*`)
 
 - Bridged eager tools from `agy-fast`: `batch_search`, `quick_outline`, `read_slices`, `apply_edits`, `run_checks`
 - Guarded DAG orchestrator: `run_plan`
-- Internal `plan_only` tools: `terminal`, `read_text`, `list_dir`
+- Internal `plan_only` tools: `terminal` (separate `stdout`/`stderr`, secret env scrubbing, timeout `killTree`, 96 KiB tail cap), `read_text`, `list_dir`
 
 ## Commands
 
 ```bash
 npm run build
 npm test
-node scripts/install.mjs                   # build & install (preserves prod mcp_config.json / providers.json)
-node scripts/install.mjs --reset-config    # backup & reset prod configs from defaults
+node scripts/install.mjs                    # build & install (preserves prod mcp_config.json / providers.json)
+node scripts/install.mjs --reset-config     # backup & reset prod configs from defaults
 node scripts/install.mjs --disable-agy-fast # backup config.json, disable agy-fast, enable agy-fast-mode
+```
+
+## Optional `fff` Search Backend
+
+To enable the experimental `fff` search engine in the bridged `agy-fast` backend, add these variables under `mcpServers.fast.env` in `~/.gemini/config/plugins/agy-fast-mode/mcp_config.json` (preserved across upgrades):
+
+```json
+{
+  "AGY_FAST_SEARCH_ENGINE": "fff",
+  "AGY_FAST_FFF_MODULE": "/path/to/@ff-labs/fff-node/dist/index.js"
+}
 ```
 
 ## Extending via `providers.json`
@@ -46,3 +64,13 @@ Add entries to `~/.gemini/config/plugins/agy-fast-mode/providers.json`:
   ]
 }
 ```
+
+## Credits & References
+
+- [`INK-Q/agy-fast`](https://github.com/INK-Q/agy-fast) — backend batching tools and `SessionStart` snapshot
+- [`YuhuaJiang2002/HarnessMM`](https://github.com/YuhuaJiang2002/HarnessMM) — Executable Decision Graph (EDG) & guarded decision reuse concepts
+- [`jlon/pi-harnessmm`](https://github.com/jlon/pi-harnessmm) — `localGuard`, `schemaMatches`, and `terminal` adapter design reference
+
+## License
+
+Apache-2.0 — see [LICENSE](LICENSE).
