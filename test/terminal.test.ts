@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -64,4 +64,17 @@ test("terminal reports missing cwd cleanly", async () => {
   assert.equal(rec.ok, false);
   assert.equal(rec.return_code, 1);
   assert.match(rec.stderr ?? "", /does not exist/);
+});
+
+test("terminal resolves relative cwd against plan cwd", async () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "afm-term-rel-"));
+  const sub = path.join(dir, "sub");
+  mkdirSync(sub);
+  try {
+    const rec = await runTerminal({ command: "pwd", cwd: "sub" }, { cwd: dir });
+    assert.equal(rec.ok, true);
+    assert.equal(rec.stdout.trim(), sub);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

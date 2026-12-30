@@ -20,7 +20,7 @@ Unified Antigravity MCP facade over [`agy-fast`](https://github.com/INK-Q/agy-fa
 
 - Bridged eager tools from `agy-fast`: `batch_search`, `quick_outline`, `read_slices`, `apply_edits`, `run_checks`
 - Guarded DAG orchestrator: `run_plan`
-- Internal `plan_only` tools: `terminal` (separate `stdout`/`stderr`, secret env scrubbing, timeout `killTree`, 96 KiB tail cap), `read_text`, `list_dir`
+- Internal `plan_only` tools: `terminal` (separate `stdout`/`stderr`, secret env scrubbing, timeout `killTree`, 96 KiB tail cap), `read_text`, `list_dir`, and optional `jev_classify` (enabled when `AGY_FAST_JEV_URL` is set)
 
 ## Commands
 
@@ -40,6 +40,64 @@ To enable the experimental `fff` search engine in the bridged `agy-fast` backend
 {
   "AGY_FAST_SEARCH_ENGINE": "fff",
   "AGY_FAST_FFF_MODULE": "/path/to/@ff-labs/fff-node/dist/index.js"
+}
+```
+
+## Optional `jev_classify` (`plan_only` System One Router)
+
+Configure a System One-compatible endpoint under `mcpServers.fast.env` in `~/.gemini/config/plugins/agy-fast-mode/mcp_config.json` to enable `jev_classify` inside `run_plan` (it stays `plan_only` and never adds a top-level eager tool):
+
+```json
+{
+  "AGY_FAST_JEV_URL": "http://127.0.0.1:3425/v1/systemone",
+  "AGY_FAST_JEV_MODEL": "group/jev",
+  "AGY_FAST_JEV_API_KEY": "your-api-key",
+  "AGY_FAST_JEV_TIMEOUT_MS": "8000"
+}
+```
+
+- **Security**: `AGY_FAST_JEV_URL` must use `https:` (plain `http:` is allowed only for loopback hosts `127.0.0.1`, `localhost`, `[::1]`, with no embedded credentials). API keys are never echoed in error messages.
+- **Modes**: Only `bool` (wire `noul`) and `choice` (no `score`).
+- **Fail-closed `uncertain` verdict** (default `minConfidence: 0.75`):
+  - `bool`: `probability >= 0.75` -> `"true"`, `<= 0.25` -> `"false"`, gray band `0.25–0.75` -> `"uncertain"` (`confident: false`).
+  - `choice`: auto-injects an `"uncertain"` criterion if omitted; picks `"uncertain"` whenever the model selects `"uncertain"` or `confidence < minConfidence`.
+  - Upstream HTTP/network/timeout/parse errors or missing `fromStep` return `ok: false` so downstream guards stop safely.
+- Use `jev_classify` only for explicit enum/routing decisions (never open-ended "is the task done / is the code correct" checks):
+
+```json
+{
+  "steps": [
+    { "id": "s1", "tool": "terminal", "args": { "command": "npm test" } },
+    {
+      "id": "j1",
+      "tool": "jev_classify",
+      "after": "s1",
+      "guard": { "return_code": 1 },
+      "args": {
+        "mode": "choice",
+        "fromStep": "s1",
+        "instructions": "Classify the failure in prev_receipt",
+        "criteria": {
+          "lint": "Only lint or formatting errors",
+          "test": "Unit test assertion failures"
+        }
+      }
+    },
+    {
+      "id": "fix_lint",
+      "tool": "terminal",
+      "after": "j1",
+      "guard": { "json_equals": { "path": ["verdict"], "expectedJson": "\"lint\"" } },
+      "args": { "command": "npm run lint:fix" }
+    },
+    {
+      "id": "fallback",
+      "tool": "terminal",
+      "after": "j1",
+      "guard": { "json_equals": { "path": ["verdict"], "expectedJson": "\"uncertain\"" } },
+      "args": { "command": "echo NEEDS_HUMAN_TRIAGE" }
+    }
+  ]
 }
 ```
 

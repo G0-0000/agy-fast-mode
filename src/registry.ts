@@ -6,9 +6,11 @@ import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { normalizeMcpToolResult } from "./receipt.ts";
+import { sanitizeSchemaForHost } from "./schema.ts";
 import type { ToolExposeMode, ToolSpec } from "./types.ts";
 import { createAgyFastBridge } from "./providers/agy-fast-bridge.ts";
 import { createFsReadonlyTools } from "./providers/fs-readonly.ts";
+import { createJevClassifyTool, isJevConfigured } from "./providers/jev-classify.ts";
 import { StdioMcpClient } from "./providers/mcp-client.ts";
 import { createTerminalTool, killAllActiveTerminals } from "./providers/terminal.ts";
 
@@ -59,7 +61,7 @@ export class ToolRegistry {
   private readonly includeBridge: boolean;
   private readonly includeExternal: boolean;
 
-  constructor(options?: { includeBridge?: boolean; includeExternal?: boolean }) {
+  constructor(options?: { includeBridge?: boolean; includeExternal?: boolean; includeJev?: boolean }) {
     this.includeBridge = options?.includeBridge ?? true;
     this.includeExternal = options?.includeExternal ?? true;
 
@@ -67,6 +69,9 @@ export class ToolRegistry {
     this.register(createTerminalTool());
     for (const tool of createFsReadonlyTools()) {
       this.register(tool);
+    }
+    if (options?.includeJev ?? isJevConfigured()) {
+      this.register(createJevClassifyTool());
     }
   }
 
@@ -81,9 +86,25 @@ export class ToolRegistry {
     this.initPromise = (async () => {
       if (this.includeBridge) {
         const bridge = createAgyFastBridge();
-        this.closers.push(() => bridge.close());
-        const bridgeTools = await bridge.loadTools();
-        for (const t of bridgeTools) this.register(t);
+        try {
+          const bridgeTools = await bridge.loadTools();
+          this.closers.push(() => bridge.close());
+          for (const t of bridgeTools) {
+            if (this.tools.has(t.name)) {
+              process.stderr.write(`[agy-fast-mode] bridge tool '${t.name}' skipped: collides with existing built-in tool\n`);
+              continue;
+            }
+            this.register({
+              ...t,
+              inputSchema: t.expose === "eager" ? sanitizeSchemaForHost(t.inputSchema) : t.inputSchema,
+            });
+          }
+        } catch (err) {
+          await bridge.close().catch(() => {});
+          process.stderr.write(
+            `[agy-fast-mode] agy-fast bridge failed to load (continuing with local tools): ${err instanceof Error ? err.message : String(err)}\n`,
+          );
+        }
       }
 
       if (this.includeExternal) {
@@ -95,9 +116,9 @@ export class ToolRegistry {
             env: cfg.env,
             cwd: cfg.cwd,
           });
-          this.closers.push(() => client.close());
           try {
             const remoteTools = await client.listTools();
+            this.closers.push(() => client.close());
             const prefix = cfg.toolPrefix ?? `${cfg.name}_`;
             const expose: ToolExposeMode = cfg.expose === "eager" ? "eager" : "plan_only";
             const readOnly = cfg.readOnly === true;
@@ -107,7 +128,9 @@ export class ToolRegistry {
               this.register({
                 name: localName,
                 description: rt.description ?? "",
-                inputSchema: rt.inputSchema ?? { type: "object" },
+                inputSchema: expose === "eager"
+                  ? sanitizeSchemaForHost(rt.inputSchema)
+                  : (rt.inputSchema ?? { type: "object" }),
                 expose,
                 readOnly,
                 execute: async (args) => {
@@ -117,6 +140,7 @@ export class ToolRegistry {
               });
             }
           } catch (err) {
+            await client.close().catch(() => {});
             process.stderr.write(
               `[agy-fast-mode] external provider '${cfg.name}' failed to load: ${err instanceof Error ? err.message : String(err)}\n`,
             );

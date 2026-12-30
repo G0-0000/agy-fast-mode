@@ -7,6 +7,7 @@
  */
 import { localGuard, validateGuardSpec } from "./guard.ts";
 import { appendLedger, sha256Hex } from "./ledger.ts";
+import { validateJevCriteria } from "./providers/jev-classify.ts";
 import { formatForModel, MAX_MODEL_BYTES } from "./receipt.ts";
 import type { ToolRegistry } from "./registry.ts";
 import { findUnresolvedTemplate, schemaMatches } from "./schema.ts";
@@ -236,6 +237,21 @@ export async function executeRunPlan(
       return failInvalid(`step '${id}' (${toolName}): ${schemaRes.error}`, input.steps.length);
     }
 
+    if (toolName === "jev_classify") {
+      if (typeof args.fromStep === "string" && !declaredIds.has(args.fromStep)) {
+        return failInvalid(`step '${id}': fromStep references unknown or forward step '${args.fromStep}'`, input.steps.length);
+      }
+      const hasFromStep = typeof args.fromStep === "string";
+      const hasState = isPlainObject(args.state) && Object.keys(args.state).length > 0;
+      if (!hasFromStep && !hasState) {
+        return failInvalid(`step '${id}': jev_classify requires 'fromStep' or a non-empty 'state' object`, input.steps.length);
+      }
+      const critRes = validateJevCriteria(args.mode, args.criteria);
+      if (!critRes.ok) {
+        return failInvalid(`step '${id}': ${critRes.error}`, input.steps.length);
+      }
+    }
+
     let guard: GuardSpec | null;
     if (rawStep.guard === undefined) {
       guard = after !== null ? { ok: true } : null;
@@ -258,12 +274,93 @@ export async function executeRunPlan(
   }
 
   // --- Phase 2: Deterministic DAG execution ---
-  const stepCtx: ExecContext = { ...ctx, cwd: effectiveCwd };
+  const receiptMap = new Map<string, UnifiedReceipt>();
+  const stepCtx: ExecContext = { ...ctx, cwd: effectiveCwd, stepReceipts: receiptMap };
   const executed = new Map<string, { receipt: UnifiedReceipt; ms: number; step: NormalizedStep }>();
+  const skipped = new Set<string>();
   const trace: StepTraceEntry[] = [];
   let lastExecutedId: string | null = null;
   let outcome: PlanResult["outcome"] = "completed";
   let stopReason: string | undefined;
+
+  const propagateSkipped = (): void => {
+    let changed = true;
+    while (changed) {
+      changed = false;
+      for (const s of normalized) {
+        if (executed.has(s.id) || skipped.has(s.id)) continue;
+        if (s.after !== null && skipped.has(s.after)) {
+          skipped.add(s.id);
+          trace.push({
+            id: s.id,
+            tool: s.tool,
+            status: "skipped",
+            return_code: -1,
+            ms: 0,
+            guard_verdict: "skipped_upstream",
+            guard_reason: `upstream '${s.after}' skipped`,
+          });
+          changed = true;
+          continue;
+        }
+        const skippedDep = s.deps.find((d) => skipped.has(d));
+        if (skippedDep) {
+          skipped.add(s.id);
+          trace.push({
+            id: s.id,
+            tool: s.tool,
+            status: "skipped",
+            return_code: -1,
+            ms: 0,
+            guard_verdict: "skipped_upstream",
+            guard_reason: `dep '${skippedDep}' skipped`,
+          });
+          changed = true;
+        }
+      }
+    }
+  };
+
+  const pickNextGuarded = (candidates: NormalizedStep[]): { step: NormalizedStep; verdict: string } | null => {
+    const eligible: Array<{ step: NormalizedStep; verdict: string }> = [];
+    let newlySkipped = false;
+    for (const cand of candidates) {
+      if (cand.guard === null) {
+        eligible.push({ step: cand, verdict: "unconditional" });
+        continue;
+      }
+      const prevReceipt = cand.after !== null ? executed.get(cand.after)?.receipt : undefined;
+      const verdict = localGuard(cand.guard, prevReceipt);
+      if (!verdict.known) {
+        outcome = "deferred";
+        stopReason = `guard_unknown on '${cand.id}': ${verdict.reason ?? "unreadable receipt"}`;
+        if (newlySkipped) propagateSkipped();
+        return null;
+      }
+      if (verdict.eligible) {
+        eligible.push({ step: cand, verdict: "pass" });
+      } else {
+        skipped.add(cand.id);
+        newlySkipped = true;
+        trace.push({
+          id: cand.id,
+          tool: cand.tool,
+          status: "skipped",
+          return_code: -1,
+          ms: 0,
+          guard_verdict: "false",
+          guard_reason: verdict.reason,
+        });
+      }
+    }
+    if (newlySkipped) propagateSkipped();
+    if (eligible.length > 1) {
+      outcome = "deferred";
+      stopReason = `ambiguous_branch: multiple guards matched [${eligible.map((e) => e.step.id).join(", ")}]`;
+      return null;
+    }
+    return eligible.length === 1 ? eligible[0] : null;
+  };
 
   for (let round = 0; round < maxSteps; round++) {
     let nextStep: NormalizedStep | null = null;
@@ -272,57 +369,44 @@ export async function executeRunPlan(
     if (lastExecutedId === null) {
       nextStep = normalized[0];
     } else {
-      // Evaluate successors chained after the immediately preceding executed step.
-      const successors = normalized.filter(
-        (s) => !executed.has(s.id) && s.after === lastExecutedId && s.deps.every((d) => executed.has(d)),
+      // 1. Evaluate successors chained after the immediately preceding executed step.
+      const immediate = normalized.filter(
+        (s) => !executed.has(s.id) && !skipped.has(s.id) && s.after === lastExecutedId && s.deps.every((d) => executed.has(d)),
       );
-
-      if (successors.length > 0) {
-        const prevReceipt = executed.get(lastExecutedId)!.receipt;
-        const eligible: Array<{ step: NormalizedStep; verdict: string }> = [];
-        for (const cand of successors) {
-          if (cand.guard === null) {
-            eligible.push({ step: cand, verdict: "unconditional" });
-            continue;
-          }
-          const verdict = localGuard(cand.guard, prevReceipt);
-          if (!verdict.known) {
-            outcome = "deferred";
-            stopReason = `guard_unknown on '${cand.id}': ${verdict.reason ?? "unreadable receipt"}`;
-            nextStep = null;
-            eligible.length = 0;
-            break;
-          }
-          if (verdict.eligible) {
-            eligible.push({ step: cand, verdict: "pass" });
-          } else {
-            trace.push({
-              id: cand.id,
-              tool: cand.tool,
-              status: "skipped",
-              return_code: -1,
-              ms: 0,
-              guard_verdict: "false",
-              guard_reason: verdict.reason,
-            });
-          }
-        }
+      if (immediate.length > 0) {
+        const picked = pickNextGuarded(immediate);
         if (outcome === "deferred") break;
-        if (eligible.length > 1) {
-          outcome = "deferred";
-          stopReason = `ambiguous_branch: multiple guards matched [${eligible.map((e) => e.step.id).join(", ")}]`;
-          break;
-        }
-        if (eligible.length === 1) {
-          nextStep = eligible[0].step;
-          nextGuardVerdict = eligible[0].verdict;
+        if (picked) {
+          nextStep = picked.step;
+          nextGuardVerdict = picked.verdict;
         }
       }
 
-      // If no guarded successor matched, check for an explicit unconditional root (after: null).
+      // 2. Evaluate cross-branch successors whose `after` ran earlier and whose `deps` are now satisfied.
+      if (!nextStep) {
+        const deferredReady = normalized.filter(
+          (s) =>
+            !executed.has(s.id) &&
+            !skipped.has(s.id) &&
+            s.after !== null &&
+            s.after !== lastExecutedId &&
+            executed.has(s.after) &&
+            s.deps.every((d) => executed.has(d)),
+        );
+        if (deferredReady.length > 0) {
+          const picked = pickNextGuarded(deferredReady);
+          if (outcome === "deferred") break;
+          if (picked) {
+            nextStep = picked.step;
+            nextGuardVerdict = picked.verdict;
+          }
+        }
+      }
+
+      // 3. Check for explicit unconditional roots (after: null / '__root__').
       if (!nextStep) {
         const uncondRoots = normalized.filter(
-          (s) => !executed.has(s.id) && s.after === null && s.deps.every((d) => executed.has(d)),
+          (s) => !executed.has(s.id) && !skipped.has(s.id) && s.after === null && s.deps.every((d) => executed.has(d)),
         );
         if (uncondRoots.length > 0) {
           nextStep = uncondRoots[0];
@@ -357,6 +441,7 @@ export async function executeRunPlan(
     }
     const ms = Date.now() - t0;
 
+    receiptMap.set(nextStep.id, receipt);
     executed.set(nextStep.id, { receipt, ms, step: nextStep });
     trace.push({
       id: nextStep.id,

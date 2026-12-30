@@ -46,29 +46,22 @@ export function validateGuardSpec(guard: unknown): { ok: boolean; error?: string
       if (typeof val !== "string") return { ok: false, error: "guard.stdout_equals must be a string" };
     } else if (key === "json_equals") {
       if (!isPlainObject(val)) {
-        return { ok: false, error: "guard.json_equals must be an object with 'expectedJson' or 'value' (and optional 'path': string[])" };
+        return { ok: false, error: "guard.json_equals must be an object with 'expectedJson' (and optional 'path': string[])" };
       }
-      const hasVal = Object.hasOwn(val, "value");
-      const hasExpectedJson = Object.hasOwn(val, "expectedJson");
-      if (!hasVal && !hasExpectedJson) {
-        return { ok: false, error: "guard.json_equals must specify 'expectedJson' or 'value'" };
+      if (!Object.hasOwn(val, "expectedJson") || typeof val.expectedJson !== "string") {
+        return { ok: false, error: "guard.json_equals.expectedJson must be a JSON string" };
       }
-      if (hasExpectedJson) {
-        if (typeof val.expectedJson !== "string") {
-          return { ok: false, error: "guard.json_equals.expectedJson must be a JSON string" };
-        }
-        try {
-          JSON.parse(val.expectedJson);
-        } catch {
-          return { ok: false, error: "guard.json_equals.expectedJson must be valid JSON" };
-        }
+      try {
+        JSON.parse(val.expectedJson);
+      } catch {
+        return { ok: false, error: "guard.json_equals.expectedJson must be valid JSON" };
       }
       if (Object.hasOwn(val, "path")) {
         if (!Array.isArray(val.path) || val.path.some((seg) => typeof seg !== "string")) {
           return { ok: false, error: "guard.json_equals.path must be an array of strings" };
         }
       }
-      const extra = Object.keys(val).filter((k) => k !== "path" && k !== "value" && k !== "expectedJson");
+      const extra = Object.keys(val).filter((k) => k !== "path" && k !== "expectedJson");
       if (extra.length > 0) {
         return { ok: false, error: `guard.json_equals has unexpected key(s): ${extra.join(", ")}` };
       }
@@ -160,14 +153,12 @@ export function localGuard(guard: GuardSpec | unknown, receipt: UnifiedReceipt |
       if (!Object.hasOwn(receipt, "json") || receipt.json === undefined) {
         return { known: false, eligible: false, reason: "non_json_receipt" };
       }
-      const spec = expected as { path?: string[]; value?: unknown; expectedJson?: string };
-      let expectedVal: unknown = spec.value;
-      if (!Object.hasOwn(spec, "value") && typeof spec.expectedJson === "string") {
-        try {
-          expectedVal = JSON.parse(spec.expectedJson);
-        } catch {
-          return { known: false, eligible: false, reason: "invalid_expected_json" };
-        }
+      const spec = expected as { path?: string[]; expectedJson: string };
+      let expectedVal: unknown;
+      try {
+        expectedVal = JSON.parse(spec.expectedJson);
+      } catch {
+        return { known: false, eligible: false, reason: "invalid_expected_json" };
       }
       const target = spec.path && spec.path.length > 0
         ? resolveJsonPath(receipt.json, spec.path)

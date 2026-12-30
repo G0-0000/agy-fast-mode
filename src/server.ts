@@ -37,11 +37,20 @@ function sendError(id: unknown, code: number, message: string): void {
 }
 
 async function handleRequest(msg: Record<string, unknown>): Promise<void> {
+  if (!msg || typeof msg !== "object" || Array.isArray(msg)) {
+    sendError(null, -32600, "Invalid Request");
+    return;
+  }
   const id = msg.id;
   const method = msg.method;
-  const params = (msg.params && typeof msg.params === "object" ? msg.params : {}) as Record<string, unknown>;
+  const params = (msg.params && typeof msg.params === "object" && !Array.isArray(msg.params) ? msg.params : {}) as Record<string, unknown>;
 
-  if (typeof method !== "string") return;
+  if (typeof method !== "string" || method.length === 0) {
+    if (id !== undefined) {
+      sendError(id, -32600, "Invalid Request: method must be a non-empty string");
+    }
+    return;
+  }
 
   // Notifications have no id.
   if (id === undefined) return;
@@ -108,7 +117,17 @@ async function handleRequest(msg: Record<string, unknown>): Promise<void> {
         return;
       }
 
-      const receipt = await tool.execute(args, { cwd, readOnlyMode, cacheDir });
+      let receipt;
+      try {
+        receipt = await tool.execute(args, { cwd, readOnlyMode, cacheDir });
+      } catch (err) {
+        const errText = err instanceof Error ? err.message : String(err);
+        sendResult(id, {
+          content: [{ type: "text", text: `Tool '${toolName}' failed: ${errText}` }],
+          isError: true,
+        });
+        return;
+      }
       const rawOut = receipt.stdout || receipt.stderr || "";
       const formatted = formatForModel(rawOut, cacheDir, toolName);
       sendResult(id, {
@@ -143,14 +162,20 @@ const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity 
 rl.on("line", (line) => {
   const trimmed = line.trim();
   if (!trimmed) return;
-  let parsed: Record<string, unknown>;
+  let parsed: unknown;
   try {
-    parsed = JSON.parse(trimmed) as Record<string, unknown>;
+    parsed = JSON.parse(trimmed);
   } catch {
     sendError(null, -32700, "Parse error");
     return;
   }
-  void handleRequest(parsed);
+  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+    sendError(null, -32600, "Invalid Request");
+    return;
+  }
+  void handleRequest(parsed as Record<string, unknown>).catch((err) => {
+    sendError(null, -32603, err instanceof Error ? err.message : String(err));
+  });
 });
 rl.on("close", () => {
   void shutdown();

@@ -8,6 +8,7 @@
  */
 import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
+import path from "node:path";
 import { MAX_GUARD_BYTES, truncateTailBytes, tryParseJson } from "../receipt.ts";
 import type { ExecContext, ToolSpec, UnifiedReceipt } from "../types.ts";
 
@@ -28,13 +29,31 @@ export function scrubbedEnvironment(): NodeJS.ProcessEnv {
 }
 
 function killTree(pid: number): void {
-  try {
-    if (process.platform !== "win32") {
+  if (process.platform === "win32") {
+    try {
+      const killer = spawn("taskkill", ["/pid", String(pid), "/T", "/F"], {
+        stdio: "ignore",
+        windowsHide: true,
+      });
+      killer.unref?.();
+      killer.on("error", () => {
+        try {
+          process.kill(pid, "SIGKILL");
+        } catch {
+          /* already exited */
+        }
+      });
+      return;
+    } catch {
+      /* fall through to direct kill */
+    }
+  } else {
+    try {
       process.kill(-pid, "SIGKILL");
       return;
+    } catch {
+      /* fall through to direct kill */
     }
-  } catch {
-    /* fall through to direct kill */
   }
   try {
     process.kill(pid, "SIGKILL");
@@ -60,7 +79,7 @@ export async function runTerminal(
   request: TerminalRequest,
   options: { cwd: string; signal?: AbortSignal; shell?: string },
 ): Promise<UnifiedReceipt> {
-  const cwd = request.cwd ?? options.cwd;
+  const cwd = request.cwd ? path.resolve(options.cwd, request.cwd) : options.cwd;
   if (!existsSync(cwd)) {
     return {
       ok: false,
@@ -129,12 +148,26 @@ export async function runTerminal(
   options.signal?.addEventListener("abort", onAbort, { once: true });
 
   const exitCode = await new Promise<number>((resolve) => {
+    let settled = false;
+    let exitFallback: ReturnType<typeof setTimeout> | undefined;
+    const finish = (code: number) => {
+      if (settled) return;
+      settled = true;
+      if (exitFallback) clearTimeout(exitFallback);
+      resolve(code);
+    };
     child.on("error", (err) => {
       errChunks.push(Buffer.from(String(err), "utf8"));
-      resolve(127);
+      finish(127);
     });
     child.on("close", (code) => {
-      resolve(code ?? (timedOut ? 124 : 1));
+      finish(code ?? (timedOut ? 124 : 1));
+    });
+    child.on("exit", (code) => {
+      if (timedOut || options.signal?.aborted) {
+        exitFallback = setTimeout(() => finish(code ?? (timedOut ? 124 : 1)), 200);
+        exitFallback.unref?.();
+      }
     });
   });
 

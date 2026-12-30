@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, truncateSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -25,6 +25,13 @@ test("read_text slices lines and rejects binary/missing files", async () => {
     const bin = await tools.read_text.execute({ path: "bin.dat" }, ctx);
     assert.equal(bin.ok, false);
     assert.match(bin.stderr ?? "", /binary/);
+
+    const hugePath = path.join(dir, "huge.log");
+    writeFileSync(hugePath, "");
+    truncateSync(hugePath, 11 * 1024 * 1024);
+    const huge = await tools.read_text.execute({ path: "huge.log" }, ctx);
+    assert.equal(huge.ok, false);
+    assert.match(huge.stderr ?? "", /too large/);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

@@ -140,6 +140,69 @@ export function schemaMatches(
   return { ok: true };
 }
 
+function sanitizeSchemaNode(node: unknown, isRoot: boolean): Record<string, unknown> {
+  if (!isPlainObject(node)) {
+    return isRoot ? { type: "object", properties: {} } : { type: "string" };
+  }
+  const out: Record<string, unknown> = structuredClone(node);
+
+  if (Array.isArray(out.type)) {
+    const first = out.type.find((t): t is string => typeof t === "string" && t !== "null");
+    out.type = first ?? "string";
+  } else if (out.type !== undefined && typeof out.type !== "string") {
+    out.type = "string";
+  }
+
+  if (Array.isArray(out.required)) {
+    const seen = new Set<string>();
+    const deduped: string[] = [];
+    for (const item of out.required) {
+      if (typeof item !== "string") continue;
+      if (isRoot && item === "toolSummary") continue;
+      if (!seen.has(item)) {
+        seen.add(item);
+        deduped.push(item);
+      }
+    }
+    out.required = deduped;
+  }
+
+  if (isPlainObject(out.properties)) {
+    const props: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(out.properties)) {
+      if (isRoot && k === "toolSummary") continue;
+      const sanitized = sanitizeSchemaNode(v, false);
+      if (typeof sanitized.type !== "string") {
+        sanitized.type = "string";
+      }
+      props[k] = sanitized;
+    }
+    out.properties = props;
+  }
+
+  if (out.items !== undefined) {
+    out.items = sanitizeSchemaNode(out.items, false);
+  }
+
+  if (isRoot && out.additionalProperties === false) {
+    delete out.additionalProperties;
+  }
+
+  return out;
+}
+
+/**
+ * Normalize a remote/external MCP tool inputSchema for Antigravity host hygiene:
+ * - Removes top-level toolSummary from properties/required (host injects it)
+ * - Removes top-level additionalProperties: false
+ * - Folds array `type` unions to a scalar string and deduplicates `required`
+ */
+export function sanitizeSchemaForHost(raw: Record<string, unknown> | undefined): Record<string, unknown> {
+  const out = sanitizeSchemaNode(raw, true);
+  if (typeof out.type !== "string") out.type = "object";
+  return out;
+}
+
 const MUSTACHE_RE = /\{\{[^{}\r\n]{1,120}\}\}/;
 
 /**

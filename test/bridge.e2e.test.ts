@@ -14,11 +14,12 @@ test("bundled MCP facade bridges agy-fast + run_plan and exits cleanly", async (
   const geminiHome = (process.env.GEMINI_HOME ?? "").trim() || path.join(os.homedir(), ".gemini");
   const serverPath = (process.env.AGY_FAST_SERVER_PATH ?? "").trim() ||
     path.join(geminiHome, "config", "plugins", "agy-fast", "dist", "mcp-server.mjs");
-  const defaultFffModule = path.join(os.homedir(), ".pi", "agent", "npm", "node_modules", "@ff-labs", "fff-node", "dist", "index.js");
-  const fffModule = (process.env.AGY_FAST_FFF_MODULE ?? "").trim() || (existsSync(defaultFffModule) ? defaultFffModule : "");
+  const fffModule = (process.env.AGY_FAST_FFF_MODULE ?? "").trim();
   const env: NodeJS.ProcessEnv = {
     AGY_FAST_MODE_CACHE_DIR: cacheDir,
     AGY_FAST_SERVER_PATH: serverPath,
+    AGY_FAST_JEV_URL: "http://127.0.0.1:3425/v1/systemone",
+    AGY_FAST_JEV_MODEL: "group/jev",
   };
   if (fffModule) {
     env.AGY_FAST_SEARCH_ENGINE = process.env.AGY_FAST_SEARCH_ENGINE || "fff";
@@ -46,6 +47,9 @@ test("bundled MCP facade bridges agy-fast + run_plan and exits cleanly", async (
 
     const applyEdits = tools.find((t) => t.name === "apply_edits");
     assert.match(applyEdits?.description ?? "", /never wrap in input/i);
+    const runPlan = tools.find((t) => t.name === "run_plan");
+    const stepsDesc = ((runPlan?.inputSchema as Record<string, unknown>)?.properties as Record<string, Record<string, unknown>>)?.steps?.description;
+    assert.match(String(stepsDesc ?? ""), /jev_classify/);
 
     // Antigravity host schema hygiene: host appends `toolSummary` to top-level required.
     const checkSchema = (node: unknown, ptr: string): void => {

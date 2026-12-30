@@ -34,21 +34,21 @@ test("guard stdout_contains / stdout_not_contains / stdout_equals", () => {
 });
 
 test("guard json_equals nested path and mismatch", () => {
-  assert.equal(localGuard({ json_equals: { path: ["nested", "count"], value: 3 } }, okReceipt).eligible, true);
-  const mismatch = localGuard({ json_equals: { path: ["status"], value: "FAIL" } }, okReceipt);
+  assert.equal(localGuard({ json_equals: { path: ["nested", "count"], expectedJson: "3" } }, okReceipt).eligible, true);
+  const mismatch = localGuard({ json_equals: { path: ["status"], expectedJson: '"FAIL"' } }, okReceipt);
   assert.equal(mismatch.known, true);
   assert.equal(mismatch.eligible, false);
 
-  const missingPath = localGuard({ json_equals: { path: ["nested", "nope"], value: 1 } }, okReceipt);
+  const missingPath = localGuard({ json_equals: { path: ["nested", "nope"], expectedJson: "1" } }, okReceipt);
   assert.equal(missingPath.known, false);
   assert.equal(missingPath.eligible, false);
 
-  const nonJson = localGuard({ json_equals: { value: "x" } }, failReceipt);
+  const nonJson = localGuard({ json_equals: { expectedJson: '"x"' } }, failReceipt);
   assert.equal(nonJson.known, false);
   assert.equal(nonJson.eligible, false);
 
-  assert.equal(localGuard({ json_equals: { path: ["nested", "count"], expectedJson: "3" } }, okReceipt).eligible, true);
-  assert.equal(localGuard({ json_equals: { path: ["status"], expectedJson: '"FAIL"' } }, okReceipt).eligible, false);
+  // Undocumented `value` key is now rejected to match advertised schema.
+  assert.equal(validateGuardSpec({ json_equals: { path: ["status"], value: "PASS" } }).ok, false);
   assert.equal(localGuard({ json_equals: { path: ["status"], expectedJson: "{bad" } }, okReceipt).known, false);
 });
 

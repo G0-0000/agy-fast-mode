@@ -197,3 +197,117 @@ test("spills output exceeding 8400 bytes", async () => {
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("cross-branch after + deps runs after dependency completes", async () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "afm-plan-deps-"));
+  const reg = makeRegistry();
+  try {
+    const res = await executeRunPlan(
+      {
+        toolSummary: "Cross-branch deps",
+        steps: [
+          { id: "s1", tool: "terminal", args: { command: "echo ROOT_OK" } },
+          { id: "s2", tool: "terminal", args: { command: "echo MID_OK" }, after: "s1", guard: { return_code: 0 } },
+          { id: "s3", tool: "terminal", args: { command: "echo JOIN_OK" }, after: "s1", deps: ["s2"], guard: { stdout_contains: "ROOT_OK" } },
+        ],
+      },
+      reg,
+      makeCtx(dir),
+    );
+    assert.equal(res.outcome, "completed");
+    assert.equal(res.steps_executed, 3);
+    assert.deepEqual(res.trace.map((t) => t.id), ["s1", "s2", "s3"]);
+    assert.match(res.text, /JOIN_OK/);
+  } finally {
+    await reg.closeAll();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("fail-closed stopped, guard_unknown deferred, and explicit __root__ steps", async () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "afm-plan-fc-"));
+  const reg = makeRegistry();
+  try {
+    const stopped = await executeRunPlan(
+      {
+        toolSummary: "Failure without recovery",
+        steps: [
+          { id: "s1", tool: "terminal", args: { command: "exit 3" } },
+          { id: "s2", tool: "terminal", args: { command: "echo NEVER" }, guard: { return_code: 0 } },
+        ],
+      },
+      reg,
+      makeCtx(dir),
+    );
+    assert.equal(stopped.outcome, "stopped");
+    assert.equal(stopped.steps_executed, 1);
+
+    const deferred = await executeRunPlan(
+      {
+        toolSummary: "Non-JSON json_equals",
+        steps: [
+          { id: "s1", tool: "terminal", args: { command: "echo plain-text" } },
+          { id: "s2", tool: "terminal", args: { command: "echo NEVER" }, guard: { json_equals: { path: ["a"], expectedJson: "1" } } },
+        ],
+      },
+      reg,
+      makeCtx(dir),
+    );
+    assert.equal(deferred.outcome, "deferred");
+    assert.match(deferred.reason ?? "", /guard_unknown/);
+    assert.equal(deferred.steps_executed, 1);
+
+    const multiRoot = await executeRunPlan(
+      {
+        toolSummary: "Two roots",
+        steps: [
+          { id: "r1", tool: "terminal", args: { command: "echo FIRST" }, after: "__root__" },
+          { id: "r2", tool: "terminal", args: { command: "echo SECOND" }, after: "__root__" },
+        ],
+      },
+      reg,
+      makeCtx(dir),
+    );
+    assert.equal(multiRoot.outcome, "completed");
+    assert.equal(multiRoot.steps_executed, 2);
+    assert.match(multiRoot.text, /SECOND/);
+  } finally {
+    await reg.closeAll();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("skipped branch transitively marks downstream after/deps steps in trace", async () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "afm-plan-skipprop-"));
+  const reg = makeRegistry();
+  try {
+    const res = await executeRunPlan(
+      {
+        toolSummary: "Transitive skip propagation",
+        steps: [
+          { id: "s1", tool: "terminal", args: { command: "echo ROOT_OK" } },
+          { id: "b1", tool: "terminal", args: { command: "echo FAIL_BRANCH" }, after: "s1", guard: { return_code: 1 } },
+          { id: "b2", tool: "terminal", args: { command: "echo OK_BRANCH" }, after: "s1", guard: { ok: true } },
+          { id: "c1", tool: "terminal", args: { command: "echo AFTER_B1" }, after: "b1", guard: { ok: true } },
+          { id: "c2", tool: "terminal", args: { command: "echo DEP_B1" }, after: "s1", deps: ["b1"], guard: { ok: true } },
+          { id: "d1", tool: "terminal", args: { command: "echo AFTER_C1" }, after: "c1", guard: { ok: true } },
+        ],
+      },
+      reg,
+      makeCtx(dir),
+    );
+    assert.equal(res.outcome, "completed");
+    assert.equal(res.steps_executed, 2);
+    assert.match(res.text, /OK_BRANCH/);
+    const byId = new Map(res.trace.map((t) => [t.id, t]));
+    assert.equal(byId.get("b2")?.status, "ok");
+    assert.equal(byId.get("b1")?.status, "skipped");
+    for (const id of ["c1", "c2", "d1"]) {
+      assert.equal(byId.get(id)?.status, "skipped", `${id} should be skipped`);
+      assert.equal(byId.get(id)?.guard_verdict, "skipped_upstream", `${id} verdict`);
+    }
+  } finally {
+    await reg.closeAll();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

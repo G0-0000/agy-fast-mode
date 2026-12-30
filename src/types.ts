@@ -17,6 +17,7 @@ export interface ExecContext {
   signal?: AbortSignal;
   readOnlyMode: boolean;
   cacheDir: string;
+  stepReceipts?: ReadonlyMap<string, UnifiedReceipt>;
 }
 
 export type ToolExposeMode = "eager" | "plan_only";

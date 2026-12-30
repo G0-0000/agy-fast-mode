@@ -13,8 +13,58 @@ export interface StdioMcpClientOptions {
   command: string;
   args: string[];
   env?: NodeJS.ProcessEnv;
+  inheritEnv?: boolean;
   cwd?: string;
   callTimeoutMs?: number;
+}
+
+const SAFE_ENV_KEYS = new Set([
+  "PATH",
+  "HOME",
+  "USER",
+  "LOGNAME",
+  "SHELL",
+  "TMPDIR",
+  "TEMP",
+  "TMP",
+  "LANG",
+  "LC_ALL",
+  "LC_CTYPE",
+  "TERM",
+  "NO_PROXY",
+  "no_proxy",
+  "HTTP_PROXY",
+  "http_proxy",
+  "HTTPS_PROXY",
+  "https_proxy",
+  "NODE_ENV",
+  "GEMINI_HOME",
+  "XDG_CACHE_HOME",
+  "XDG_CONFIG_HOME",
+  "XDG_DATA_HOME",
+  "XDG_STATE_HOME",
+  "SystemRoot",
+  "ComSpec",
+  "APPDATA",
+  "LOCALAPPDATA",
+]);
+
+/** Build a non-secret baseline environment merged with explicit provider env overrides. */
+export function buildSafeChildEnv(
+  extra?: NodeJS.ProcessEnv,
+  parentEnv: NodeJS.ProcessEnv = process.env,
+): NodeJS.ProcessEnv {
+  const clean: NodeJS.ProcessEnv = {};
+  for (const key of SAFE_ENV_KEYS) {
+    const val = parentEnv[key];
+    if (val !== undefined) clean[key] = val;
+  }
+  if (extra) {
+    for (const [key, val] of Object.entries(extra)) {
+      if (val !== undefined) clean[key] = val;
+    }
+  }
+  return clean;
 }
 
 export interface RemoteToolDef {
@@ -56,12 +106,16 @@ export class StdioMcpClient {
   private handleLine(line: string): void {
     const trimmed = line.trim();
     if (!trimmed) return;
-    let msg: Record<string, unknown>;
+    let parsed: unknown;
     try {
-      msg = JSON.parse(trimmed) as Record<string, unknown>;
+      parsed = JSON.parse(trimmed);
     } catch {
       return;
     }
+    if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return;
+    }
+    const msg = parsed as Record<string, unknown>;
 
     // Server-initiated request (e.g. roots/list)
     if (typeof msg.method === "string" && msg.id !== undefined) {
@@ -127,7 +181,9 @@ export class StdioMcpClient {
       this.stderrTail = "";
       const child = spawn(this.options.command, this.options.args, {
         cwd: this.options.cwd,
-        env: { ...process.env, ...(this.options.env ?? {}) },
+        env: this.options.inheritEnv
+          ? { ...process.env, ...(this.options.env ?? {}) }
+          : buildSafeChildEnv(this.options.env),
         stdio: ["pipe", "pipe", "pipe"],
       });
       this.child = child;
@@ -136,21 +192,23 @@ export class StdioMcpClient {
         const next = this.stderrTail + chunk.toString("utf8");
         this.stderrTail = next.length > 2048 ? next.slice(-2048) : next;
       });
+      child.stderr.on("error", () => {});
 
       const rl = readline.createInterface({ input: child.stdout, crlfDelay: Infinity });
       this.rl = rl;
       rl.on("line", (line) => this.handleLine(line));
 
       const cleanupChild = (reason: string) => {
-        if (this.child === child) {
-          this.child = null;
-          this.rl?.close();
-          this.rl = null;
-        }
+        if (this.child !== child) return;
+        this.child = null;
+        this.rl?.close();
+        this.rl = null;
         const suffix = this.stderrTail.trim() ? ` | stderr: ${this.stderrTail.trim()}` : "";
         this.rejectAll(new Error(`${this.options.name} exited (${reason})${suffix}`));
       };
 
+      child.stdin.on("error", (err) => cleanupChild(`stdin error: ${err.message}`));
+      child.stdout.on("error", (err) => cleanupChild(`stdout error: ${err.message}`));
       child.on("error", (err) => cleanupChild(`spawn error: ${err.message}`));
       child.on("exit", (code, signal) => cleanupChild(`code=${code ?? "null"} signal=${signal ?? "null"}`));
 
