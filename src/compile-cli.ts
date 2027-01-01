@@ -511,6 +511,38 @@ function wireMcpConfig(targetDir: string): {
   return { mcpConfigPath, backupPath: createdBackup, alreadyWired: false };
 }
 
+function commitManifestWithOptionalWire(
+  cacheDir: string,
+  manifestPath: string,
+  nextManifest: CompileManifest,
+  targetDir: string,
+  shouldWire: boolean,
+): {
+  hubEnvActive: boolean;
+  mcpWire: { mcpConfigPath: string; backupPath: string | null; alreadyWired: boolean } | null;
+} {
+  const hubEnvPath = resolveHubEnvPath(cacheDir);
+  const prevManifest = existsSync(manifestPath) ? readFileSync(manifestPath, "utf8") : null;
+  const prevHubEnv = existsSync(hubEnvPath) ? readFileSync(hubEnvPath, "utf8") : null;
+
+  atomicWriteJson(manifestPath, nextManifest);
+  const hubEnvActive = syncHubEnv(cacheDir, nextManifest);
+
+  let mcpWire: { mcpConfigPath: string; backupPath: string | null; alreadyWired: boolean } | null = null;
+  if (shouldWire) {
+    try {
+      mcpWire = wireMcpConfig(targetDir);
+    } catch (err) {
+      if (prevManifest !== null) atomicWriteText(manifestPath, prevManifest);
+      else rmSync(manifestPath, { force: true });
+      if (prevHubEnv !== null) atomicWriteText(hubEnvPath, prevHubEnv);
+      else rmSync(hubEnvPath, { force: true });
+      throw err;
+    }
+  }
+  return { hubEnvActive, mcpWire };
+}
+
 function formatHelp(): string {
   return `Usage: agy-fast-mode compile [options]
 
@@ -781,8 +813,13 @@ export function runCompileCli(argv: string[]): { exitCode: number; output: Recor
         excluded: [...excludedSet].sort(),
         targets: prunedTargets,
       };
-      atomicWriteJson(manifestPath, next);
-      const hubEnvActive = syncHubEnv(opts.cacheDir, next);
+      const { hubEnvActive, mcpWire } = commitManifestWithOptionalWire(
+        opts.cacheDir,
+        manifestPath,
+        next,
+        opts.targetDir,
+        opts.wireMcp,
+      );
       return {
         exitCode: 0,
         output: {
@@ -795,10 +832,11 @@ export function runCompileCli(argv: string[]): { exitCode: number; output: Recor
           compiled: [],
           failed: [],
           skipped: discovery.skipped,
-          mcpWire: null,
+          mcpWire,
         },
       };
     }
+    const mcpWire = opts.wireMcp ? wireMcpConfig(opts.targetDir) : null;
     return {
       exitCode: onlySet ? 1 : 0,
       output: {
@@ -811,7 +849,7 @@ export function runCompileCli(argv: string[]): { exitCode: number; output: Recor
         compiled: [],
         failed: [],
         skipped: discovery.skipped,
-        mcpWire: null,
+        mcpWire,
       },
     };
   }
@@ -866,13 +904,13 @@ export function runCompileCli(argv: string[]): { exitCode: number; output: Recor
     excluded: [...excludedSet].sort(),
     targets: nextTargets,
   };
-  atomicWriteJson(manifestPath, manifest);
-  const hubEnvActive = syncHubEnv(opts.cacheDir, manifest);
-
-  let mcpWire: { mcpConfigPath: string; backupPath: string | null; alreadyWired: boolean } | null = null;
-  if (opts.wireMcp) {
-    mcpWire = wireMcpConfig(opts.targetDir);
-  }
+  const { hubEnvActive, mcpWire } = commitManifestWithOptionalWire(
+    opts.cacheDir,
+    manifestPath,
+    manifest,
+    opts.targetDir,
+    opts.wireMcp,
+  );
 
   const hubFailed = failed.some((f) => f.name === "hub");
   const explicitOnlyFailed = onlySet !== null && failed.some((f) => onlySet.has(f.name));

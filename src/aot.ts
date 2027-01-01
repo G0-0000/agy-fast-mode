@@ -41,11 +41,17 @@ export interface AcceleratedCommandResult {
 }
 
 const JS_TS_EXTS = new Set([".mjs", ".js", ".cjs", ".ts", ".mts", ".cts"]);
-const RESOLVE_EXTS = [".ts", ".mts", ".cts", ".js", ".mjs", ".cjs"];
+const RESOLVE_EXTS = [".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs"];
+const TS_EXT_MAP: Record<string, string[]> = {
+  ".js": [".ts", ".tsx", ".mts", ".cts"],
+  ".mjs": [".mts", ".ts"],
+  ".cjs": [".cts", ".ts"],
+  ".jsx": [".tsx"],
+};
 const JS_RUNNERS = new Set(["node", "bun"]);
 const MAX_SOURCE_GRAPH_FILES = 200;
 const RELATIVE_IMPORT_RE =
-  /(?:import|export)\s+(?:[^"'`]*?\s+from\s+)?["'](\.\.?\/[^"']+)["']|\brequire\s*\(\s*["'](\.\.?\/[^"']+)["']\s*\)/g;
+  /(?:import|export)\s+(?:[^"'`]*?\s+from\s+)?["'](\.\.?\/[^"']+)["']|\b(?:require|import)\s*\(\s*["'](\.\.?\/[^"']+)["']\s*\)/g;
 
 export function resolveGeminiHome(): string {
   return (process.env.GEMINI_HOME ?? "").trim() || path.join(os.homedir(), ".gemini");
@@ -117,8 +123,14 @@ export function sha256File(filePath: string): string | null {
 function resolveLocalImport(fromFile: string, specifier: string): string | null {
   const base = path.resolve(path.dirname(fromFile), specifier);
   const candidates = [base];
-  for (const ext of RESOLVE_EXTS) candidates.push(`${base}${ext}`);
-  for (const ext of RESOLVE_EXTS) candidates.push(path.join(base, `index${ext}`));
+  const ext = path.extname(base).toLowerCase();
+  const mappedExts = TS_EXT_MAP[ext];
+  if (mappedExts) {
+    const stem = base.slice(0, -ext.length);
+    for (const mapped of mappedExts) candidates.push(`${stem}${mapped}`);
+  }
+  for (const resolveExt of RESOLVE_EXTS) candidates.push(`${base}${resolveExt}`);
+  for (const resolveExt of RESOLVE_EXTS) candidates.push(path.join(base, `index${resolveExt}`));
   for (const cand of candidates) {
     if (isRegularFile(cand)) return path.resolve(cand);
   }

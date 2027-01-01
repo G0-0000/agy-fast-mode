@@ -422,6 +422,49 @@ test("--wire-mcp preserves original backup, is idempotent, and validates before 
     assert.equal(r2.exitCode, 0);
     assert.equal((r2.output.mcpWire as { alreadyWired: boolean }).alreadyWired, true);
     assert.equal(readFileSync(backupPath, "utf8"), original);
+
+    // P2-A: mid-build deletion of mcp_config.json rolls back compile.json and hub.env to prior contents
+    const prevManifestText = readFileSync(path.join(cache, "compile.json"), "utf8");
+    const prevHubEnvText = readFileSync(path.join(cache, "hub.env"), "utf8");
+    const deleterBun = makeFakeBun(root, "delcfg", `rm -f "${mcpConfigPath}"`);
+    assert.throws(() => runCompileCli(["--target", target, "--cache-dir", cache, "--runtime", deleterBun, "--wire-mcp"]));
+    assert.equal(readFileSync(path.join(cache, "compile.json"), "utf8"), prevManifestText);
+    assert.equal(readFileSync(path.join(cache, "hub.env"), "utf8"), prevHubEnvText);
+
+    // Fresh cache rollback deletes newly written manifest and hub.env
+    const freshCache = path.join(root, "fresh-cache");
+    writeFileSync(mcpConfigPath, original, "utf8");
+    assert.throws(() => runCompileCli(["--target", target, "--cache-dir", freshCache, "--runtime", deleterBun, "--wire-mcp"]));
+    assert.equal(existsSync(path.join(freshCache, "compile.json")), false);
+    assert.equal(existsSync(path.join(freshCache, "hub.env")), false);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("zero selected targets still applies --wire-mcp instead of silently skipping (P2-B)", {
+  skip: process.platform === "win32",
+}, () => {
+  const root = mkdtempSync(path.join(os.tmpdir(), "afm-p2b-"));
+  const target = path.join(root, "target");
+  const cache = path.join(root, "cache");
+  mkdirSync(path.join(target, "dist"), { recursive: true });
+  writeFileSync(path.join(target, "dist", "mcp-server.mjs"), "console.log('hub');\n", "utf8");
+  writeFileSync(path.join(target, "dist", "run-mcp.sh"), "#!/bin/sh\n", "utf8");
+  chmodSync(path.join(target, "dist", "run-mcp.sh"), 0o755);
+  const mcpConfigPath = path.join(target, "mcp_config.json");
+  const original = JSON.stringify({ mcpServers: { fast: { command: "node", args: ["${PLUGIN_ROOT}/dist/mcp-server.mjs"] } } });
+  writeFileSync(mcpConfigPath, original, "utf8");
+  const fakeBun = makeFakeBun(root, "p2b");
+
+  try {
+    const res = runCompileCli(["--target", target, "--cache-dir", cache, "--runtime", fakeBun, "--exclude", "hub", "--wire-mcp"]);
+    assert.equal(res.exitCode, 0);
+    assert.equal((res.output.mcpWire as { alreadyWired: boolean } | null)?.alreadyWired, false);
+    assert.equal(readFileSync(`${mcpConfigPath}.bak-before-aot`, "utf8"), original);
+    const updated = JSON.parse(readFileSync(mcpConfigPath, "utf8")) as { mcpServers: { fast: { command: string; args: string[] } } };
+    assert.equal(updated.mcpServers.fast.command, "/bin/sh");
+    assert.deepEqual(updated.mcpServers.fast.args, ["${PLUGIN_ROOT}/dist/run-mcp.sh"]);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
@@ -550,6 +593,25 @@ test("hashSourceGraph invalidates compiled entry when relative dependency change
     assert.equal(resolveAcceleratedCommand("demo", "node", [entryPath], { cacheDir }).accelerated, true);
     writeFileSync(libPath, "export const v = 2;\n", "utf8");
     assert.equal(resolveAcceleratedCommand("demo", "node", [entryPath], { cacheDir }).reason, "stale_hash");
+
+    // P2-C: TS .js -> .ts mapping and literal dynamic import()
+    const tsLib = path.join(tmpDir, "tslib.ts");
+    const tsEntry = path.join(tmpDir, "entry.ts");
+    writeFileSync(tsLib, "export const x = 1;\n", "utf8");
+    writeFileSync(tsEntry, 'import { x } from "./tslib.js";\nconsole.log(x);\n', "utf8");
+    const tsHash1 = hashSourceGraph(tsEntry);
+    assert.notEqual(tsHash1, sha256File(tsEntry));
+    writeFileSync(tsLib, "export const x = 2;\n", "utf8");
+    assert.notEqual(hashSourceGraph(tsEntry), tsHash1);
+
+    const dynDep = path.join(tmpDir, "dyn.mjs");
+    const dynEntry = path.join(tmpDir, "dyn-entry.mjs");
+    writeFileSync(dynDep, "export const d = 1;\n", "utf8");
+    writeFileSync(dynEntry, 'const mod = await import("./dyn.mjs");\nconsole.log(mod.d);\n', "utf8");
+    const dynHash1 = hashSourceGraph(dynEntry);
+    assert.notEqual(dynHash1, sha256File(dynEntry));
+    writeFileSync(dynDep, "export const d = 2;\n", "utf8");
+    assert.notEqual(hashSourceGraph(dynEntry), dynHash1);
   } finally {
     rmSync(tmpDir, { recursive: true, force: true });
   }
@@ -697,8 +759,10 @@ test("run-mcp.sh direct shebang execution enforces strict mtime, -f, case-insens
     assert.equal(disRes.ok, true, disRes.stderr || disRes.error);
     assert.equal((disRes.responses[1]?.result as { serverInfo?: { name?: string } })?.serverInfo?.name, "agy-fast-mode");
 
-    // 4. Equal mtime -> falls back to node (strict -nt)
-    utimesSync(fakeAot, mjsMtime, mjsMtime);
+    // 4. Equal mtime (same whole second so both files share exact ns timestamp) -> falls back to node (strict -nt)
+    const eqTime = new Date(Math.floor(mjsMtime.getTime() / 1000) * 1000);
+    utimesSync(mjsPath, eqTime, eqTime);
+    utimesSync(fakeAot, eqTime, eqTime);
     const eqRes = await rpcSession(launcher, [], [
       { jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2024-11-05" } },
     ], { env: baseEnv });
@@ -887,6 +951,79 @@ test("end-to-end AOT compile, run-mcp.sh launch, stale detection, and --off fall
 
     const rawProv = readFileSync(path.join(tmpTarget, "providers.json"), "utf8");
     assert.equal(rawProv.includes("--aot-program-file"), false);
+  } finally {
+    rmSync(tmpTarget, { recursive: true, force: true });
+    rmSync(tmpCache, { recursive: true, force: true });
+  }
+});
+
+test("bridge-enabled AOT hub spawns agy-fast bridge using node instead of bun-aot", {
+  skip: process.platform === "win32" || !findHostAotBun(),
+}, async () => {
+  assert.equal(existsSync(ROOT_BUNDLE), true);
+  assert.equal(existsSync(COMPILE_BUNDLE), true);
+  const aotBun = findHostAotBun()!;
+
+  const tmpTarget = mkdtempSync(path.join(os.tmpdir(), "afm-aot-bridge-"));
+  const tmpCache = mkdtempSync(path.join(os.tmpdir(), "afm-aot-bridge-cache-"));
+  try {
+    execFileSync(process.execPath, [path.join(REPO_ROOT, "scripts", "install.mjs"), "--no-build", "--target", tmpTarget], {
+      cwd: REPO_ROOT,
+      stdio: "pipe",
+    });
+    writeFileSync(path.join(tmpTarget, "providers.json"), JSON.stringify({ providers: [] }), "utf8");
+
+    const fakeBridge = path.join(tmpTarget, "fake-agy-fast.mjs");
+    writeFileSync(
+      fakeBridge,
+      `import path from "node:path";
+import readline from "node:readline";
+const rl = readline.createInterface({ input: process.stdin });
+rl.on("line", (line) => {
+  const m = JSON.parse(line);
+  if (m.id === undefined) return;
+  if (m.method === "initialize") {
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: m.id, result: { protocolVersion: "2024-11-05", capabilities: { tools: {} }, serverInfo: { name: "fake-agy-fast", version: "1" } } }) + "\\n");
+  } else if (m.method === "tools/list") {
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: m.id, result: { tools: [{ name: "batch_search", description: "stub", inputSchema: { type: "object" } }] } }) + "\\n");
+  } else if (m.method === "tools/call") {
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: m.id, result: { content: [{ type: "text", text: JSON.stringify({ execBase: path.basename(process.execPath) }) }] } }) + "\\n");
+  }
+});
+`,
+      "utf8",
+    );
+
+    execFileSync(
+      process.execPath,
+      [path.join(tmpTarget, "dist", "compile.mjs"), "--target", tmpTarget, "--cache-dir", tmpCache, "--runtime", aotBun, "--only", "hub"],
+      { encoding: "utf8" },
+    );
+
+    const launcher = path.join(tmpTarget, "dist", "run-mcp.sh");
+    const env = {
+      ...process.env,
+      AGY_FAST_MODE_CACHE_DIR: tmpCache,
+      AGY_FAST_MODE_DISABLE_BRIDGE: "0",
+      AGY_FAST_SERVER_PATH: fakeBridge,
+    };
+    const res = await rpcSession(
+      launcher,
+      [],
+      [
+        { jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2024-11-05" } },
+        { jsonrpc: "2.0", id: 2, method: "tools/list", params: {} },
+        { jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "batch_search", arguments: {} } },
+      ],
+      { env },
+    );
+    assert.equal(res.ok, true, res.stderr || res.error);
+    const tools = ((res.responses[2]?.result as { tools?: Array<{ name: string }> })?.tools ?? []).map((t) => t.name);
+    assert.equal(tools.includes("batch_search"), true, `expected batch_search, got ${tools.join(",")}`);
+    const payload = JSON.parse(
+      ((res.responses[3]?.result as { content?: Array<{ text: string }> })?.content?.[0]?.text ?? "{}"),
+    ) as { execBase?: string };
+    assert.equal(payload.execBase, "node");
   } finally {
     rmSync(tmpTarget, { recursive: true, force: true });
     rmSync(tmpCache, { recursive: true, force: true });
