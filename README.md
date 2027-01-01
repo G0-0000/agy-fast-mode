@@ -12,15 +12,17 @@ Unified Antigravity MCP facade over [`agy-fast`](https://github.com/INK-Q/agy-fa
 ## Layout
 
 - Working repo: `<repo-root>` (`agy-fast-mode`)
+- Bundled adapter plugins: `plugins/` (e.g. `plugins/aft-agy`, built & copied to prod by `scripts/install.mjs`)
 - Production plugin dir: `~/.gemini/config/plugins/agy-fast-mode`
 - Cache / spills / ledger: `~/.gemini/cache/agy-fast-mode`
 - Backend dependency: `~/.gemini/config/plugins/agy-fast/dist/mcp-server.mjs` (override via `AGY_FAST_SERVER_PATH`)
 
 ## Exposed Tools (`mcp_agy-fast-mode_fast_*`)
 
-- Bridged eager tools from `agy-fast`: `batch_search`, `quick_outline`, `read_slices`, `apply_edits`, `run_checks`
+- Bridged eager tools from `agy-fast` (disabled when `AGY_FAST_MODE_DISABLE_BRIDGE=1` or `true` in `mcp_config.json` `env`): `batch_search`, `quick_outline`, `read_slices`, `apply_edits`, `run_checks`
 - Guarded DAG orchestrator: `run_plan`
 - Internal `plan_only` tools: `terminal` (separate `stdout`/`stderr`, secret env scrubbing, timeout `killTree`, 96 KiB tail cap), `read_text`, `list_dir`, and optional `jev_classify` (enabled when `AGY_FAST_JEV_URL` is set)
+- External provider tools: configured declaratively in `providers.json` (e.g. `plugins/aft-agy`)
 
 ## Commands
 
@@ -103,7 +105,12 @@ Configure a System One-compatible endpoint under `mcpServers.fast.env` in `~/.ge
 
 ## Extending via `providers.json`
 
-Add entries to `~/.gemini/config/plugins/agy-fast-mode/providers.json`:
+Add entries to `~/.gemini/config/plugins/agy-fast-mode/providers.json` (existing production `providers.json` is preserved by `scripts/install.mjs`; merge manually or back up before using `--reset-config`):
+
+- `include` / `exclude`: declarative remote tool name lists (`exclude` overrides `include`).
+- `callTimeoutMs`: optional default per-call timeout (ms) for this provider (default `150000`).
+- `tools.<remoteName>`: optional per-tool override `{ name?, expose?, readOnly?, timeoutMs? }`.
+- `env`: explicit child environment overrides (`buildSafeChildEnv` does not forward arbitrary shell exports).
 
 ```json
 {
@@ -117,7 +124,13 @@ Add entries to `~/.gemini/config/plugins/agy-fast-mode/providers.json`:
       "env": {},
       "expose": "plan_only",
       "toolPrefix": "example_",
-      "readOnly": true
+      "readOnly": true,
+      "callTimeoutMs": 150000,
+      "include": ["search", "read"],
+      "exclude": ["write"],
+      "tools": {
+        "search": { "name": "example_search", "expose": "plan_only", "readOnly": true, "timeoutMs": 60000 }
+      }
     }
   ]
 }

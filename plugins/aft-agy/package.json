@@ -1,0 +1,15 @@
+{
+  "name": "aft-agy",
+  "version": "0.1.0",
+  "description": "Standalone MCP stdio adapter bridging AFT (Agent Foundational Toolkit) via @cortexkit/aft-bridge for Antigravity and agy-fast-mode.",
+  "type": "module",
+  "license": "Apache-2.0",
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "scripts": {
+    "build": "mkdir -p dist && bun build src/server.ts --target=node --outfile=dist/aft-agy.mjs",
+    "test": "node --test test/*.test.ts",
+    "typecheck": "tsc --noEmit -p tsconfig.json"
+  }
+}

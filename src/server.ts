@@ -22,7 +22,9 @@ function resolveCacheDir(): string {
 
 const cacheDir = resolveCacheDir();
 const readOnlyMode = process.env.AGY_FAST_MODE_READONLY === "1" || process.env.AGY_FAST_MODE_READONLY === "true";
-const registry = new ToolRegistry();
+const disableBridge =
+  process.env.AGY_FAST_MODE_DISABLE_BRIDGE === "1" || process.env.AGY_FAST_MODE_DISABLE_BRIDGE === "true";
+const registry = new ToolRegistry({ includeBridge: !disableBridge });
 
 function send(msg: Record<string, unknown>): void {
   process.stdout.write(`${JSON.stringify(msg)}\n`);
@@ -81,7 +83,7 @@ async function handleRequest(msg: Record<string, unknown>): Promise<void> {
       eager.push({
         name: "run_plan",
         description:
-          "Execute a deterministic, guarded multi-step DAG (HarnessMM-style) in one MCP call to skip round trips. Supports chained steps (after), closed-set guards (ok, return_code, stdout_contains, stdout_not_contains, stdout_equals, stderr_empty, json_equals), compact output, and internal tools (terminal, read_text, list_dir, plus all bridged tools). Pass top-level fields directly (never wrap in input).",
+          "Execute a deterministic, guarded multi-step DAG (HarnessMM-style) in one MCP call to skip round trips. Supports chained steps (after), closed-set guards (ok, return_code, stdout_contains, stdout_not_contains, stdout_equals, stderr_empty, json_equals), compact output, and internal tools (terminal, read_text, list_dir, plus all configured provider tools). Pass top-level fields directly (never wrap in input).",
         inputSchema: buildRunPlanSchema(registry.listAllToolNames()),
       });
       sendResult(id, { tools: eager });

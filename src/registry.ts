@@ -14,6 +14,13 @@ import { createJevClassifyTool, isJevConfigured } from "./providers/jev-classify
 import { StdioMcpClient } from "./providers/mcp-client.ts";
 import { createTerminalTool, killAllActiveTerminals } from "./providers/terminal.ts";
 
+export interface ExternalToolOverride {
+  expose?: ToolExposeMode;
+  readOnly?: boolean;
+  name?: string;
+  timeoutMs?: number;
+}
+
 export interface ExternalProviderConfig {
   name: string;
   enabled?: boolean;
@@ -25,21 +32,25 @@ export interface ExternalProviderConfig {
   expose?: ToolExposeMode;
   toolPrefix?: string;
   readOnly?: boolean;
+  callTimeoutMs?: number;
+  include?: string[];
+  exclude?: string[];
+  tools?: Record<string, ExternalToolOverride>;
 }
 
 interface ProvidersFile {
   providers?: ExternalProviderConfig[];
 }
 
-export function resolveProvidersPath(): string {
-  const explicit = (process.env.AGY_FAST_MODE_PROVIDERS ?? "").trim();
+export function resolveProvidersPath(explicitPath?: string): string {
+  const explicit = (explicitPath ?? process.env.AGY_FAST_MODE_PROVIDERS ?? "").trim();
   if (explicit) return explicit;
   const selfDir = path.dirname(fileURLToPath(import.meta.url));
   return path.resolve(selfDir, "..", "providers.json");
 }
 
-function loadExternalProviderConfigs(): ExternalProviderConfig[] {
-  const filePath = resolveProvidersPath();
+function loadExternalProviderConfigs(providersPath?: string): ExternalProviderConfig[] {
+  const filePath = resolveProvidersPath(providersPath);
   if (!existsSync(filePath)) return [];
   try {
     const parsed = JSON.parse(readFileSync(filePath, "utf8")) as ProvidersFile;
@@ -60,10 +71,12 @@ export class ToolRegistry {
   private initialized = false;
   private readonly includeBridge: boolean;
   private readonly includeExternal: boolean;
+  private readonly providersPath?: string;
 
-  constructor(options?: { includeBridge?: boolean; includeExternal?: boolean; includeJev?: boolean }) {
+  constructor(options?: { includeBridge?: boolean; includeExternal?: boolean; includeJev?: boolean; providersPath?: string }) {
     this.includeBridge = options?.includeBridge ?? true;
     this.includeExternal = options?.includeExternal ?? true;
+    this.providersPath = options?.providersPath;
 
     // Register local built-in plan_only tools immediately.
     this.register(createTerminalTool());
@@ -108,23 +121,45 @@ export class ToolRegistry {
       }
 
       if (this.includeExternal) {
-        for (const cfg of loadExternalProviderConfigs()) {
+        for (const cfg of loadExternalProviderConfigs(this.providersPath)) {
           const client = new StdioMcpClient({
             name: cfg.name,
             command: cfg.command,
             args: Array.isArray(cfg.args) ? cfg.args : [],
             env: cfg.env,
             cwd: cfg.cwd,
+            callTimeoutMs: typeof cfg.callTimeoutMs === "number" && cfg.callTimeoutMs > 0 ? cfg.callTimeoutMs : undefined,
           });
           try {
             const remoteTools = await client.listTools();
             this.closers.push(() => client.close());
             const prefix = cfg.toolPrefix ?? `${cfg.name}_`;
-            const expose: ToolExposeMode = cfg.expose === "eager" ? "eager" : "plan_only";
-            const readOnly = cfg.readOnly === true;
+            const defaultExpose: ToolExposeMode = cfg.expose === "eager" ? "eager" : "plan_only";
+            const defaultReadOnly = cfg.readOnly === true;
+            const includeSet = Array.isArray(cfg.include) ? new Set(cfg.include) : null;
+            const excludeSet = Array.isArray(cfg.exclude) ? new Set(cfg.exclude) : null;
+            const overrides = cfg.tools && typeof cfg.tools === "object" ? cfg.tools : {};
             for (const rt of remoteTools) {
-              const localName = `${prefix}${rt.name}`;
-              if (this.tools.has(localName)) continue;
+              if (includeSet && !includeSet.has(rt.name)) continue;
+              if (excludeSet && excludeSet.has(rt.name)) continue;
+              const override = Object.hasOwn(overrides, rt.name) ? overrides[rt.name] : undefined;
+              const localName = typeof override?.name === "string" && override.name.trim().length > 0
+                ? override.name.trim()
+                : `${prefix}${rt.name}`;
+              if (this.tools.has(localName)) {
+                process.stderr.write(
+                  `[agy-fast-mode] external tool '${cfg.name}:${rt.name}' as '${localName}' skipped: collides with existing tool\n`,
+                );
+                continue;
+              }
+              const expose: ToolExposeMode =
+                override?.expose === "eager" || override?.expose === "plan_only"
+                  ? override.expose
+                  : defaultExpose;
+              const readOnly = typeof override?.readOnly === "boolean" ? override.readOnly : defaultReadOnly;
+              const toolTimeoutMs = typeof override?.timeoutMs === "number" && override.timeoutMs > 0
+                ? override.timeoutMs
+                : undefined;
               this.register({
                 name: localName,
                 description: rt.description ?? "",
@@ -134,7 +169,7 @@ export class ToolRegistry {
                 expose,
                 readOnly,
                 execute: async (args) => {
-                  const res = await client.callTool(rt.name, args);
+                  const res = await client.callTool(rt.name, args, toolTimeoutMs);
                   return normalizeMcpToolResult(res);
                 },
               });

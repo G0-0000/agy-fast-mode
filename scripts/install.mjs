@@ -52,12 +52,21 @@ const resetConfig = hasFlag("--reset-config");
 const disableAgyFast = hasFlag("--disable-agy-fast");
 const ts = timestamp();
 
-// 1. Build bundle in working repo.
+// 1. Build bundle(s) in working repo.
+const aftAgyDir = path.join(REPO_ROOT, "plugins", "aft-agy");
+const aftAgyEntry = path.join(aftAgyDir, "src", "server.ts");
+const aftAgyBundle = path.join(aftAgyDir, "dist", "aft-agy.mjs");
 if (!noBuild) {
   execFileSync("bun", ["build", "src/server.ts", "--target=node", "--outfile=dist/mcp-server.mjs"], {
     cwd: REPO_ROOT,
     stdio: "inherit",
   });
+  if (existsSync(aftAgyEntry)) {
+    execFileSync("bun", ["build", "src/server.ts", "--target=node", "--outfile=dist/aft-agy.mjs"], {
+      cwd: aftAgyDir,
+      stdio: "inherit",
+    });
+  }
 }
 
 const distBundle = path.join(REPO_ROOT, "dist", "mcp-server.mjs");
@@ -73,6 +82,9 @@ const runtimeFiles = [
   ["rules/AGENTS.md", "rules/AGENTS.md"],
   ["dist/mcp-server.mjs", "dist/mcp-server.mjs"],
 ];
+if (existsSync(aftAgyBundle)) {
+  runtimeFiles.push(["plugins/aft-agy/dist/aft-agy.mjs", "plugins/aft-agy/dist/aft-agy.mjs"]);
+}
 
 const updated = [];
 for (const [srcRel, destRel] of runtimeFiles) {
