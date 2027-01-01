@@ -76,6 +76,12 @@ export interface UserAftSettings {
   disabledTools?: string[];
   disableIndexes: boolean;
   revisionReads: boolean;
+  githubRead: boolean;
+  githubReadExplicit?: boolean;
+}
+
+export function isGithubResourcePath(target: string): boolean {
+  return /^(issue|pr):\/\//i.test(target.trim());
 }
 
 const HARNESS_ID = "mcp:aft-agy";
@@ -315,7 +321,16 @@ export function loadUserSettings(stripFn?: (input: string) => string): UserAftSe
       ? false
       : parsed.revision_reads === true;
 
-  return { editMode, outsideProject, subcConnectionFile, disabledTools, disableIndexes, revisionReads };
+  const envGithubRead = process.env.AFT_AGY_GITHUB_READ;
+  const githubObj = isRecord(parsed.github) ? parsed.github : {};
+  const githubReadExplicit = isTruthyEnv(envGithubRead) || isFalsyEnv(envGithubRead);
+  const githubRead = isTruthyEnv(envGithubRead)
+    ? true
+    : isFalsyEnv(envGithubRead)
+      ? false
+      : githubObj.read === true || githubObj.write === true;
+
+  return { editMode, outsideProject, subcConnectionFile, disabledTools, disableIndexes, revisionReads, githubRead, githubReadExplicit };
 }
 
 function readConfigTiersFallback(userConfigPath: string, projectConfigPath: string): ConfigTier[] {
@@ -355,6 +370,7 @@ export function buildConfigTiersForRoot(opts: {
   outsideProject: OutsideProjectPolicy;
   disabledTools?: string[];
   disableIndexes: boolean;
+  githubRead?: boolean;
 }): { userConfigPath: string; tiers: ConfigTier[] } {
   const userConfigPath = opts.mod?.resolveCortexKitUserConfigReadPath?.() ?? resolveUserConfigPath();
   const projectConfigPath =
@@ -391,6 +407,31 @@ export function buildConfigTiersForRoot(opts: {
       callgraph: false,
     };
   }
+  const existingGithub = isRecord(parsedUser.github) ? parsedUser.github : {};
+  mergedUser.github = {
+    ...existingGithub,
+    ...(opts.githubRead !== undefined ? { read: opts.githubRead } : {}),
+    write: false,
+  };
+
+  for (let i = 0; i < tiers.length; i++) {
+    if (tiers[i].tier !== "project") continue;
+    const parsedProj = parseJsoncText(tiers[i].doc, opts.mod?.stripJsoncSymbols);
+    if (!isRecord(parsedProj) || !isRecord(parsedProj.github)) continue;
+    if (parsedProj.github.write !== false || opts.githubRead === false) {
+      tiers[i] = {
+        ...tiers[i],
+        doc: JSON.stringify({
+          ...parsedProj,
+          github: {
+            ...parsedProj.github,
+            ...(opts.githubRead === false ? { read: false } : {}),
+            write: false,
+          },
+        }),
+      };
+    }
+  }
 
   const nextUserTier: ConfigTier = {
     tier: "user",
@@ -405,6 +446,22 @@ export function buildConfigTiersForRoot(opts: {
   }
 
   return { userConfigPath, tiers };
+}
+
+export function buildPoolConfigOverrides(opts: {
+  harness: string;
+  storageDir?: string;
+  userConfigPath: string;
+  tiers: ConfigTier[];
+  githubReadExplicit: boolean;
+}): Record<string, unknown> {
+  return {
+    harness: opts.harness,
+    ...(opts.storageDir ? { storage_dir: opts.storageDir } : {}),
+    // AFT re-reads cortexkit_user_config_path from disk, overriding in-memory github.read.
+    ...(!opts.githubReadExplicit ? { cortexkit_user_config_path: opts.userConfigPath } : {}),
+    config: opts.tiers,
+  };
 }
 
 function resolveRealPathWithAncestors(inputPath: string, maxHops = 40): string {
@@ -509,6 +566,8 @@ export class AftSessionClient {
   readonly editMode: EditMode;
   readonly outsideProject: OutsideProjectPolicy;
   readonly revisionReads: boolean;
+  readonly githubRead: boolean;
+  private readonly githubReadExplicit: boolean;
   private readonly verbose: boolean;
   private readonly disableIndexes: boolean;
   private readonly disabledTools?: string[];
@@ -531,6 +590,8 @@ export class AftSessionClient {
     this.disabledTools = options?.disabledTools ?? loaded.disabledTools;
     this.disableIndexes = options?.disableIndexes ?? loaded.disableIndexes;
     this.revisionReads = options?.revisionReads ?? loaded.revisionReads;
+    this.githubReadExplicit = options?.githubRead !== undefined ? true : Boolean(loaded.githubReadExplicit);
+    this.githubRead = options?.githubRead ?? loaded.githubRead;
     this.verbose = options?.verbose ?? isTruthyEnv(process.env.AFT_AGY_VERBOSE);
   }
 
@@ -568,6 +629,9 @@ export class AftSessionClient {
   }
 
   assertPathAllowed(targetPath: string, projectRoot: string, access: PathAccessKind = "write"): void {
+    if (isGithubResourcePath(targetPath)) {
+      throw new Error(`Permission denied: GitHub resource '${targetPath}' cannot be accessed as a local filesystem path.`);
+    }
     if (this.outsideProject === "allow") return;
     if (this.outsideProject === "ask_to_change" && access === "read") return;
     const decode = this.bridgeMod?.decodeFileUrl ?? fallbackDecodeFileUrl;
@@ -642,17 +706,19 @@ export class AftSessionClient {
           outsideProject: this.outsideProject,
           disabledTools: this.disabledTools,
           disableIndexes: this.disableIndexes,
+          ...(this.githubReadExplicit ? { githubRead: this.githubRead } : {}),
         });
 
       const initial = buildTiers(process.cwd());
-      const configOverrides: Record<string, unknown> = {
+      const configOverrides = buildPoolConfigOverrides({
         harness: HARNESS_ID,
-        ...(typeof mod.resolveCortexKitStorageRoot === "function"
-          ? { storage_dir: mod.resolveCortexKitStorageRoot() }
-          : {}),
-        cortexkit_user_config_path: initial.userConfigPath,
-        config: initial.tiers,
-      };
+        storageDir: typeof mod.resolveCortexKitStorageRoot === "function"
+          ? mod.resolveCortexKitStorageRoot()
+          : undefined,
+        userConfigPath: initial.userConfigPath,
+        tiers: initial.tiers,
+        githubReadExplicit: this.githubReadExplicit,
+      });
 
       const pool = await mod.createAftTransportPool({
         harness: HARNESS_ID,

@@ -23,6 +23,7 @@ Standalone MCP stdio server (`NDJSON JSON-RPC 2.0`) that adapts [AFT (Agent Foun
 - `AFT_AGY_DISABLE_INDEXES` — set `1` or `true` to disable background trigram/semantic/callgraph indexes (useful for lightweight smoke tests)
 - `AFT_AGY_ENABLE_ALL` — set `1` or `true` to force `disabled_tools: []` in the user config tier
 - `AFT_AGY_REVISION_READS` — set `1`/`true` or `0`/`false` to override `revision_reads` (controls whether `ref` is exposed on `read`, `aft_outline`, `aft_zoom`)
+- `AFT_AGY_GITHUB_READ` — set `1`/`true` or `0`/`false` to override `github.read` in the in-memory config tiers without modifying `aft.jsonc`. In standalone mode, `github.write` is forced `false` in both user and project wire config tiers (in `subc` mode, daemon-side local config applies); additionally, `aft-agy`'s tool layer always fails closed on `issue://` and `pr://` write/edit/delete/move/safety/ast_grep_replace calls regardless of transport mode. When calling GitHub through a proxy, set both uppercase and lowercase proxy vars (`HTTPS_PROXY`/`https_proxy`, `NO_PROXY`/`no_proxy`) in `providers.json` `env`.
 - `AFT_AGY_SESSION_ID` — optional fixed session id for undo/checkpoint isolation
 - `AFT_AGY_VERBOSE` — set `1` or `true` to forward bridge logs to `stderr`
 

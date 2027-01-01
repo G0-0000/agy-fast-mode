@@ -9,7 +9,10 @@ const SERVER_NAME = "aft-agy";
 const SERVER_VERSION = "0.1.0";
 
 const client = new AftSessionClient();
-const tools = createAftTools(client.editMode, { revisionReads: client.revisionReads });
+const tools = createAftTools(client.editMode, {
+  revisionReads: client.revisionReads,
+  githubRead: client.githubRead,
+});
 const toolMap = new Map(tools.map((t) => [t.name, t]));
 
 function send(msg: Record<string, unknown>): void {

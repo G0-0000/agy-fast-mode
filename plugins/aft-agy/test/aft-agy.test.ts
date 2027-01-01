@@ -7,6 +7,8 @@ import { StdioMcpClient } from "../../../src/providers/mcp-client.ts";
 import {
   AftSessionClient,
   buildConfigTiersForRoot,
+  buildPoolConfigOverrides,
+  isGithubResourcePath,
   isWithinRoot,
   loadUserSettings,
   type ConfigTier,
@@ -515,6 +517,296 @@ test("bundled aft-agy MCP server runs isolated full live workflow (including bas
     }
   } finally {
     await client.close();
+    rmSync(baseDir, { recursive: true, force: true });
+  }
+});
+
+test("AFT_AGY_GITHUB_READ overrides in-memory user and project tiers without mutating aft.jsonc", () => {
+  const tmpDir = mkdtempSync(path.join(os.tmpdir(), "aft-agy-gh-settings-"));
+  const saved = {
+    XDG_CONFIG_HOME: process.env.XDG_CONFIG_HOME,
+    AFT_AGY_GITHUB_READ: process.env.AFT_AGY_GITHUB_READ,
+  };
+  try {
+    const cfgDir = path.join(tmpDir, "cortexkit");
+    mkdirSync(cfgDir, { recursive: true });
+    const cfgPath = path.join(cfgDir, "aft.jsonc");
+    const original = JSON.stringify({ edit_mode: "hashline" });
+    writeFileSync(cfgPath, original, "utf8");
+    process.env.XDG_CONFIG_HOME = tmpDir;
+
+    delete process.env.AFT_AGY_GITHUB_READ;
+    const inherited = loadUserSettings();
+    assert.equal(inherited.githubRead, false);
+    assert.equal(inherited.githubReadExplicit, false);
+
+    process.env.AFT_AGY_GITHUB_READ = "1";
+    const enabled = loadUserSettings();
+    assert.equal(enabled.githubRead, true);
+    assert.equal(enabled.githubReadExplicit, true);
+
+    process.env.AFT_AGY_GITHUB_READ = "0";
+    const disabled = loadUserSettings();
+    assert.equal(disabled.githubRead, false);
+    assert.equal(disabled.githubReadExplicit, true);
+
+    assert.equal(readFileSync(cfgPath, "utf8"), original, "aft.jsonc must never be modified");
+
+    const projCfgPath = path.join(tmpDir, "proj", ".cortexkit", "aft.jsonc");
+    const baseTiers = (githubRead?: boolean) =>
+      buildConfigTiersForRoot({
+        mod: {
+          resolveCortexKitUserConfigReadPath: () => cfgPath,
+          resolveProjectConfigReadPath: () => projCfgPath,
+          readConfigTiers: () => [
+            {
+              tier: "user",
+              source: cfgPath,
+              doc: JSON.stringify({ edit_mode: "hashline", semantic: { model: "x" }, github: { shim: false, write: true } }),
+            },
+            {
+              tier: "project",
+              source: projCfgPath,
+              doc: JSON.stringify({ github: { read: true, write: true }, disabled_tools: ["aft_move"] }),
+            },
+          ],
+        },
+        projectRoot: path.join(tmpDir, "proj"),
+        editMode: "hashline",
+        outsideProject: "ask_to_change",
+        disableIndexes: false,
+        ...(githubRead !== undefined ? { githubRead } : {}),
+      });
+
+    const onBuilt = baseTiers(true);
+    const onUser = JSON.parse(onBuilt.tiers[0].doc) as Record<string, unknown>;
+    const onProj = JSON.parse(onBuilt.tiers[1].doc) as Record<string, unknown>;
+    assert.deepEqual(onUser.github, { shim: false, read: true, write: false });
+    assert.deepEqual(onUser.semantic, { model: "x" });
+    assert.deepEqual(onProj.github, { read: true, write: false });
+    assert.deepEqual(onProj.disabled_tools, ["aft_move"]);
+
+    const offBuilt = baseTiers(false);
+    const offUser = JSON.parse(offBuilt.tiers[0].doc) as Record<string, unknown>;
+    const offProj = JSON.parse(offBuilt.tiers[1].doc) as Record<string, unknown>;
+    assert.deepEqual(offUser.github, { shim: false, read: false, write: false });
+    assert.deepEqual(offProj.github, { read: false, write: false });
+
+    const omittedBuilt = baseTiers(undefined);
+    const omittedUser = JSON.parse(omittedBuilt.tiers[0].doc) as Record<string, unknown>;
+    const omittedProj = JSON.parse(omittedBuilt.tiers[1].doc) as Record<string, unknown>;
+    assert.deepEqual(omittedUser.github, { shim: false, write: false });
+    assert.deepEqual(omittedProj.github, { read: true, write: false });
+
+    const explicitOverrides = buildPoolConfigOverrides({
+      harness: "mcp:aft-agy",
+      storageDir: "/tmp/store",
+      userConfigPath: cfgPath,
+      tiers: onBuilt.tiers,
+      githubReadExplicit: true,
+    });
+    assert.equal(Object.hasOwn(explicitOverrides, "cortexkit_user_config_path"), false);
+    assert.equal(explicitOverrides.storage_dir, "/tmp/store");
+
+    const inheritedOverrides = buildPoolConfigOverrides({
+      harness: "mcp:aft-agy",
+      storageDir: "/tmp/store",
+      userConfigPath: cfgPath,
+      tiers: omittedBuilt.tiers,
+      githubReadExplicit: false,
+    });
+    assert.equal(inheritedOverrides.cortexkit_user_config_path, cfgPath);
+  } finally {
+    for (const [k, v] of Object.entries(saved)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("githubRead descriptions, case-insensitive URI guards, trimming, and all write tool fail-closed checks", async () => {
+  assert.equal(isGithubResourcePath("issue://123"), true);
+  assert.equal(isGithubResourcePath("ISSUE://owner/repo/123"), true);
+  assert.equal(isGithubResourcePath(" Pr://owner/repo/45/diff "), true);
+  assert.equal(isGithubResourcePath("./src/issue.ts"), false);
+
+  // Defense-in-depth: assertPathAllowed itself rejects GitHub URIs even under allow policy.
+  const allowClient = new AftSessionClient({ outsideProject: "allow" });
+  assert.throws(() => allowClient.assertPathAllowed("issue://1", "/repo", "write"), /GitHub resource/i);
+  assert.throws(() => allowClient.assertPathAllowed("ISSUE://1", "/repo", "read"), /GitHub resource/i);
+
+  const toolsOff = new Map(createAftTools("hashline", { githubRead: false }).map((t) => [t.name, t]));
+  const toolsOn = new Map(createAftTools("hashline", { githubRead: true }).map((t) => [t.name, t]));
+  for (const name of ["read", "aft_outline", "aft_zoom"]) {
+    assert.doesNotMatch(toolsOff.get(name)!.description, /issue:\/\//);
+    assert.match(toolsOn.get(name)!.description, /issue:\/\//);
+    assert.match(toolsOn.get(name)!.description, /pr:\/\//);
+    checkSchemaHygiene(toolsOn.get(name)!.inputSchema, `gh:${name}`);
+  }
+
+  const assertCalls: string[] = [];
+  const toolCalls: Array<{ cmd: string; args: Record<string, unknown> }> = [];
+  const fake: AftClientLike = {
+    editMode: "hashline",
+    assertPathAllowed: (p) => {
+      assertCalls.push(p);
+      throw new Error(`unexpected assertPathAllowed for ${p}`);
+    },
+    callTool: async (_root, cmd, rawArgs) => {
+      toolCalls.push({ cmd, args: rawArgs });
+      if (cmd === "hashline_preflight") {
+        return { success: true, affected_paths: ["ISSUE://cortexkit/aft/1"], mv_destinations: [] };
+      }
+      return { success: true, text: "ok" };
+    },
+    sendCommand: async (_root, cmd) => {
+      if (cmd === "undo_preview") {
+        return { success: true, paths: ["Pr://cortexkit/aft/1"] };
+      }
+      return { success: true, paths: [] };
+    },
+  };
+
+  // githubRead: false must reject GitHub URIs on read/outline/zoom without calling AFT.
+  assert.equal((await toolsOff.get("read")!.execute({ path: "issue://cortexkit/aft/1" }, fake, "/repo")).isError, true);
+  assert.equal((await toolsOff.get("aft_outline")!.execute({ target: "ISSUE://cortexkit/aft/1" }, fake, "/repo")).isError, true);
+  assert.equal((await toolsOff.get("aft_zoom")!.execute({ batch: [{ target: " pr://cortexkit/aft/1 ", symbols: ["1"] }] }, fake, "/repo")).isError, true);
+  assert.equal(toolCalls.length, 0);
+
+  // githubRead: true trims whitespace and skips assertPathAllowed.
+  assert.equal((await toolsOn.get("read")!.execute({ path: "  pr://cortexkit/aft/1/diff  " }, fake, "/repo")).isError, undefined);
+  assert.equal((await toolsOn.get("aft_outline")!.execute({ target: "  ISSUE://cortexkit/aft/1  " }, fake, "/repo")).isError, undefined);
+  assert.equal(
+    (await toolsOn.get("aft_zoom")!.execute({ batch: [{ target: "  Pr://cortexkit/aft/1  ", symbols: ["1"] }] }, fake, "/repo")).isError,
+    undefined,
+  );
+  assert.deepEqual(assertCalls, []);
+  assert.deepEqual(toolCalls, [
+    { cmd: "read", args: { filePath: "pr://cortexkit/aft/1/diff" } },
+    { cmd: "outline", args: { target: "ISSUE://cortexkit/aft/1" } },
+    { cmd: "zoom", args: { batch: [{ target: "Pr://cortexkit/aft/1", symbols: ["1"] }] } },
+  ]);
+
+  // Every mutating tool fails closed for GitHub URIs (including uppercase and preview paths).
+  const writeRes = await toolsOn.get("write")!.execute({ path: "ISSUE://cortexkit/aft/1", content: "nope" }, fake, "/repo");
+  assert.equal(writeRes.isError, true);
+  assert.match(writeRes.text, /disabled/i);
+
+  const editHashlineRes = await toolsOn.get("edit")!.execute({ patch: "[ISSUE://cortexkit/aft/1#DEAD]\nPUT 1:\n+x" }, fake, "/repo");
+  assert.equal(editHashlineRes.isError, true);
+  assert.match(editHashlineRes.text, /disabled/i);
+
+  const toolsDefaultOn = new Map(createAftTools("default", { githubRead: true }).map((t) => [t.name, t]));
+  const editDefaultRes = await toolsDefaultOn.get("edit")!.execute(
+    { path: "Pr://cortexkit/aft/1", edits: [{ oldString: "a", newString: "b" }] },
+    fake,
+    "/repo",
+  );
+  assert.equal(editDefaultRes.isError, true);
+  assert.match(editDefaultRes.text, /disabled/i);
+
+  const astReplaceRes = await toolsOn.get("ast_grep_replace")!.execute(
+    { pattern: "a", rewrite: "b", lang: "typescript", paths: ["ISSUE://cortexkit/aft/1"], dryRun: true },
+    fake,
+    "/repo",
+  );
+  assert.equal(astReplaceRes.isError, true);
+  assert.match(astReplaceRes.text, /disabled/i);
+
+  const safetyDirectRes = await toolsOn.get("aft_safety")!.execute(
+    { op: "restore", name: "cp1", files: ["pr://cortexkit/aft/1"] },
+    fake,
+    "/repo",
+  );
+  assert.equal(safetyDirectRes.isError, true);
+  assert.match(safetyDirectRes.text, /disabled/i);
+
+  const safetyPreviewRes = await toolsOn.get("aft_safety")!.execute({ op: "undo" }, fake, "/repo");
+  assert.equal(safetyPreviewRes.isError, true);
+  assert.match(safetyPreviewRes.text, /disabled/i);
+
+  const deleteRes = await toolsOn.get("aft_delete")!.execute({ files: ["ISSUE://cortexkit/aft/1"] }, fake, "/repo");
+  assert.equal(deleteRes.isError, true);
+  assert.match(deleteRes.text, /disabled/i);
+
+  const moveRes = await toolsOn.get("aft_move")!.execute({ path: "a.ts", destination: "Pr://cortexkit/aft/1" }, fake, "/repo");
+  assert.equal(moveRes.isError, true);
+  assert.match(moveRes.text, /disabled/i);
+
+  const mutating = new Set(["write", "edit", "ast_replace", "safety", "delete", "move"]);
+  assert.equal(toolCalls.some((c) => mutating.has(c.cmd)), false);
+});
+
+test("bundled aft-agy honors AFT_AGY_GITHUB_READ=1/0 over conflicting disk aft.jsonc across project switches (no network)", async () => {
+  assert.equal(existsSync(BUNDLE), true, `Missing bundle ${BUNDLE}`);
+  const baseDir = mkdtempSync(path.join(os.tmpdir(), "aft-agy-gh-xdg-"));
+  const projA = path.join(baseDir, "proj-a");
+  const projB = path.join(baseDir, "proj-b");
+  mkdirSync(projA, { recursive: true });
+  mkdirSync(path.join(projB, ".cortexkit"), { recursive: true });
+  const xdgEnv = makeIsolatedXdg(baseDir);
+  const userCfgPath = path.join(xdgEnv.XDG_CONFIG_HOME, "cortexkit", "aft.jsonc");
+  mkdirSync(path.dirname(userCfgPath), { recursive: true });
+  const userCfgOriginal = JSON.stringify({ edit_mode: "hashline", github: { read: false, write: true } });
+  writeFileSync(userCfgPath, userCfgOriginal, "utf8");
+  writeFileSync(
+    path.join(projB, ".cortexkit", "aft.jsonc"),
+    JSON.stringify({ github: { read: true, write: true } }),
+    "utf8",
+  );
+
+  const callRead = async (c: StdioMcpClient, cwd: string, target: string) => {
+    const res = (await c.callTool("read", { cwd, path: target })) as {
+      content?: Array<{ text?: string }>;
+      isError?: boolean;
+    };
+    return {
+      text: res.content?.map((item) => item.text ?? "").join("\n") ?? "",
+      isError: res.isError === true,
+    };
+  };
+
+  const onClient = new StdioMcpClient({
+    name: "aft-agy-gh-on",
+    command: process.execPath,
+    args: [BUNDLE],
+    cwd: projA,
+    env: {
+      ...xdgEnv,
+      AFT_AGY_GITHUB_READ: "1",
+      AFT_AGY_DISABLE_INDEXES: "1",
+    },
+    callTimeoutMs: 30_000,
+  });
+  try {
+    const resA = await callRead(onClient, projA, "issue://invalid");
+    assert.doesNotMatch(resA.text, /gh_read_disabled|GitHub reads are disabled/i, `proj-a unexpectedly disabled: ${resA.text}`);
+    const resB = await callRead(onClient, projB, "issue://invalid");
+    assert.doesNotMatch(resB.text, /gh_read_disabled|GitHub reads are disabled/i, `proj-b unexpectedly disabled: ${resB.text}`);
+  } finally {
+    await onClient.close();
+  }
+
+  const offClient = new StdioMcpClient({
+    name: "aft-agy-gh-off",
+    command: process.execPath,
+    args: [BUNDLE],
+    cwd: projB,
+    env: {
+      ...xdgEnv,
+      AFT_AGY_GITHUB_READ: "0",
+      AFT_AGY_DISABLE_INDEXES: "1",
+    },
+    callTimeoutMs: 30_000,
+  });
+  try {
+    const resOff = await callRead(offClient, projB, "issue://invalid");
+    assert.equal(resOff.isError, true);
+    assert.match(resOff.text, /disabled/i);
+    assert.equal(readFileSync(userCfgPath, "utf8"), userCfgOriginal, "disk aft.jsonc must remain untouched");
+  } finally {
+    await offClient.close();
     rmSync(baseDir, { recursive: true, force: true });
   }
 });

@@ -5,7 +5,7 @@
  * - No `toolSummary` in top-level `properties` or `required`
  * - No top-level `additionalProperties: false`
  */
-import type { AftToolCallResult, EditMode, PathAccessKind } from "./bridge.ts";
+import { isGithubResourcePath, type AftToolCallResult, type EditMode, type PathAccessKind } from "./bridge.ts";
 
 export interface AftClientLike {
   readonly editMode: EditMode;
@@ -28,6 +28,7 @@ export interface AftClientLike {
 
 export interface CreateAftToolsOptions {
   revisionReads?: boolean;
+  githubRead?: boolean;
 }
 
 export interface McpToolDef {
@@ -156,6 +157,9 @@ function buildEditTool(editMode: EditMode): McpToolDef {
           ...asStringArray(preflight.affected_paths),
           ...asStringArray(preflight.mv_destinations),
         ];
+        if (targets.some(isGithubResourcePath)) {
+          return { text: "edit: GitHub writes are disabled in aft-agy (github.write=false).", isError: true };
+        }
         for (const target of targets) {
           client.assertPathAllowed(target, cwd, "write");
         }
@@ -201,6 +205,9 @@ function buildEditTool(editMode: EditMode): McpToolDef {
       if (typeof args.path !== "string" || args.path.trim().length === 0) {
         return { text: "edit: missing required parameter 'path'", isError: true };
       }
+      if (isGithubResourcePath(args.path)) {
+        return { text: "edit: GitHub writes are disabled in aft-agy (github.write=false).", isError: true };
+      }
       client.assertPathAllowed(args.path, cwd, "write");
       const rawArgs: Record<string, unknown> = { path: args.path };
       for (const key of ["appendContent", "edits", "symbol", "content"]) {
@@ -214,13 +221,31 @@ function buildEditTool(editMode: EditMode): McpToolDef {
 
 export function createAftTools(editMode: EditMode, options?: CreateAftToolsOptions): McpToolDef[] {
   const revisionReads = options?.revisionReads === true;
+  const githubRead = options?.githubRead === true;
+  const ghWriteDenied = (toolName: string) => ({
+    text: `${toolName}: GitHub writes are disabled in aft-agy (github.write=false).`,
+    isError: true,
+  });
+  const ghReadDenied = (toolName: string) => ({
+    text: `${toolName}: GitHub reads are disabled in aft-agy (set AFT_AGY_GITHUB_READ=1 to enable).`,
+    isError: true,
+  });
   const refProp = revisionReads ? { ref: { type: "string", description: "Optional git revision ref" } } : {};
+  const ghReadHint = githubRead
+    ? " Supports GitHub issues/PRs via issue://NUMBER, pr://NUMBER, pr://NUMBER/diff, or pr://NUMBER/diff/<path> (and OWNER/REPO/NUMBER forms)."
+    : "";
+  const ghOutlineHint = githubRead
+    ? " Supports GitHub issue/PR discussion outlines via issue://NUMBER or pr://NUMBER (including OWNER/REPO forms)."
+    : "";
+  const ghZoomHint = githubRead
+    ? " Supports GitHub discussion ordinals via issue://NUMBER or pr://NUMBER (including OWNER/REPO forms)."
+    : "";
 
   return [
     {
       name: "read",
       description:
-        "Read a file or directory through AFT with line numbers (and [path#TAG] header in hashline mode, required before aft_edit). For 1-2 quick read-only files <=800 lines without editing, prefer built-in read_file (0 cloud review). Supports startLine/endLine or offset/limit.",
+        `Read a file or directory through AFT with line numbers (and [path#TAG] header in hashline mode, required before aft_edit). For 1-2 quick read-only files <=800 lines without editing, prefer built-in read_file (0 cloud review). Supports startLine/endLine or offset/limit.${ghReadHint}`,
       readOnly: true,
       inputSchema: {
         type: "object",
@@ -240,8 +265,14 @@ export function createAftTools(editMode: EditMode, options?: CreateAftToolsOptio
         if (typeof args.path !== "string" || args.path.trim().length === 0) {
           return { text: "read: missing required parameter 'path'", isError: true };
         }
-        client.assertPathAllowed(args.path, cwd, "read");
-        const rawArgs: Record<string, unknown> = { filePath: args.path };
+        let targetPath = args.path;
+        if (isGithubResourcePath(targetPath)) {
+          if (!githubRead) return ghReadDenied("read");
+          targetPath = targetPath.trim();
+        } else {
+          client.assertPathAllowed(targetPath, cwd, "read");
+        }
+        const rawArgs: Record<string, unknown> = { filePath: targetPath };
         const startLine = asOptionalInt(args.startLine, "startLine");
         const endLine = asOptionalInt(args.endLine, "endLine");
         const offset = asOptionalInt(args.offset, "offset");
@@ -276,6 +307,9 @@ export function createAftTools(editMode: EditMode, options?: CreateAftToolsOptio
         }
         if (typeof args.content !== "string") {
           return { text: "write: missing required string parameter 'content'", isError: true };
+        }
+        if (isGithubResourcePath(args.path)) {
+          return { text: "write: GitHub writes are disabled in aft-agy (github.write=false).", isError: true };
         }
         client.assertPathAllowed(args.path, cwd, "write");
         const res = await client.callTool(cwd, "write", { filePath: args.path, content: args.content });
@@ -321,7 +355,7 @@ export function createAftTools(editMode: EditMode, options?: CreateAftToolsOptio
     },
     {
       name: "aft_outline",
-      description: "Return structural code outline for a file or directory via AFT tree-sitter analysis.",
+      description: `Return structural code outline for a file or directory via AFT tree-sitter analysis.${ghOutlineHint}`,
       readOnly: true,
       inputSchema: {
         type: "object",
@@ -339,8 +373,14 @@ export function createAftTools(editMode: EditMode, options?: CreateAftToolsOptio
         if (typeof args.target !== "string" || args.target.trim().length === 0) {
           return { text: "aft_outline: missing required parameter 'target'", isError: true };
         }
-        client.assertPathAllowed(args.target, cwd, "read");
-        const rawArgs: Record<string, unknown> = { target: args.target };
+        let target = args.target;
+        if (isGithubResourcePath(target)) {
+          if (!githubRead) return ghReadDenied("aft_outline");
+          target = target.trim();
+        } else {
+          client.assertPathAllowed(target, cwd, "read");
+        }
+        const rawArgs: Record<string, unknown> = { target };
         if (typeof args.files === "boolean") rawArgs.files = args.files;
         if (typeof args.includeTests === "boolean") rawArgs.includeTests = args.includeTests;
         if (revisionReads && typeof args.ref === "string" && args.ref.trim().length > 0) rawArgs.ref = args.ref.trim();
@@ -350,7 +390,7 @@ export function createAftTools(editMode: EditMode, options?: CreateAftToolsOptio
     },
     {
       name: "aft_zoom",
-      description: "Inspect specific symbols in one or more files in a single batch call, optionally with call-graph annotations.",
+      description: `Inspect specific symbols in one or more files in a single batch call, optionally with call-graph annotations.${ghZoomHint}`,
       readOnly: true,
       inputSchema: {
         type: "object",
@@ -380,13 +420,21 @@ export function createAftTools(editMode: EditMode, options?: CreateAftToolsOptio
         if (!Array.isArray(args.batch) || args.batch.length === 0) {
           return { text: "aft_zoom: 'batch' must be a non-empty array of { target, symbols }", isError: true };
         }
+        const normalizedBatch: unknown[] = [];
         for (const entry of args.batch) {
-          const target = (entry as Record<string, unknown> | null)?.target;
+          const rec = entry && typeof entry === "object" && !Array.isArray(entry) ? (entry as Record<string, unknown>) : null;
+          const target = rec?.target;
           if (typeof target === "string" && target.trim().length > 0) {
+            if (isGithubResourcePath(target)) {
+              if (!githubRead) return ghReadDenied("aft_zoom");
+              normalizedBatch.push({ ...rec, target: target.trim() });
+              continue;
+            }
             client.assertPathAllowed(target, cwd, "read");
           }
+          normalizedBatch.push(entry);
         }
-        const rawArgs: Record<string, unknown> = { batch: args.batch };
+        const rawArgs: Record<string, unknown> = { batch: normalizedBatch };
         const contextLines = asOptionalInt(args.contextLines, "contextLines");
         if (contextLines !== undefined) rawArgs.contextLines = contextLines;
         if (typeof args.callgraph === "boolean") rawArgs.callgraph = args.callgraph;
@@ -535,6 +583,7 @@ export function createAftTools(editMode: EditMode, options?: CreateAftToolsOptio
           return { text: "ast_grep_replace: 'pattern', 'rewrite', and 'lang' are required", isError: true };
         }
         const paths = asStringArray(args.paths);
+        if (paths.some(isGithubResourcePath)) return ghWriteDenied("ast_grep_replace");
         const access: PathAccessKind = args.dryRun === true ? "read" : "write";
         for (const p of paths) client.assertPathAllowed(p, cwd, access);
         const globs = asStringArray(args.globs);
@@ -607,6 +656,9 @@ export function createAftTools(editMode: EditMode, options?: CreateAftToolsOptio
           return { text: "aft_safety: op='undo' does not accept 'files'", isError: true };
         }
 
+        if ((filePath && isGithubResourcePath(filePath)) || files.some(isGithubResourcePath)) {
+          return ghWriteDenied("aft_safety");
+        }
         const access: PathAccessKind = op === "history" || op === "checkpoint" ? "read" : "write";
         if (filePath) client.assertPathAllowed(filePath, cwd, access);
         for (const f of files) client.assertPathAllowed(f, cwd, access);
@@ -617,7 +669,9 @@ export function createAftTools(editMode: EditMode, options?: CreateAftToolsOptio
             if (preview.success === false && (preview.code === "permission_denied" || preview.code === "permission_required")) {
               return formatResult(preview as AftToolCallResult, "aft_safety (undo_preview)");
             }
-            for (const p of asStringArray(preview.paths)) {
+            const previewPaths = asStringArray(preview.paths);
+            if (previewPaths.some(isGithubResourcePath)) return ghWriteDenied("aft_safety");
+            for (const p of previewPaths) {
               client.assertPathAllowed(p, cwd, "write");
             }
           } else if (op === "restore" && name) {
@@ -628,7 +682,9 @@ export function createAftTools(editMode: EditMode, options?: CreateAftToolsOptio
             if (preview.success === false && (preview.code === "permission_denied" || preview.code === "permission_required")) {
               return formatResult(preview as AftToolCallResult, "aft_safety (checkpoint_paths)");
             }
-            for (const p of asStringArray(preview.paths)) {
+            const previewPaths = asStringArray(preview.paths);
+            if (previewPaths.some(isGithubResourcePath)) return ghWriteDenied("aft_safety");
+            for (const p of previewPaths) {
               client.assertPathAllowed(p, cwd, "write");
             }
           } else if (op === "purge" && filePath) {
@@ -636,7 +692,9 @@ export function createAftTools(editMode: EditMode, options?: CreateAftToolsOptio
             if (preview.success === false && (preview.code === "permission_denied" || preview.code === "permission_required")) {
               return formatResult(preview as AftToolCallResult, "aft_safety (safety_purge_paths)");
             }
-            for (const p of asStringArray(preview.paths)) {
+            const previewPaths = asStringArray(preview.paths);
+            if (previewPaths.some(isGithubResourcePath)) return ghWriteDenied("aft_safety");
+            for (const p of previewPaths) {
               client.assertPathAllowed(p, cwd, "write");
             }
           }
@@ -669,6 +727,7 @@ export function createAftTools(editMode: EditMode, options?: CreateAftToolsOptio
         if (files.length === 0) {
           return { text: "aft_delete: 'files' must be a non-empty array of paths", isError: true };
         }
+        if (files.some(isGithubResourcePath)) return ghWriteDenied("aft_delete");
         for (const f of files) client.assertPathAllowed(f, cwd, "write");
         const rawArgs: Record<string, unknown> = { files };
         if (typeof args.recursive === "boolean") rawArgs.recursive = args.recursive;
@@ -693,6 +752,9 @@ export function createAftTools(editMode: EditMode, options?: CreateAftToolsOptio
         const cwd = resolveCwd(args, defaultCwd);
         if (typeof args.path !== "string" || typeof args.destination !== "string") {
           return { text: "aft_move: 'path' and 'destination' are required", isError: true };
+        }
+        if (isGithubResourcePath(args.path) || isGithubResourcePath(args.destination)) {
+          return ghWriteDenied("aft_move");
         }
         client.assertPathAllowed(args.path, cwd, "write");
         client.assertPathAllowed(args.destination, cwd, "write");
