@@ -133,7 +133,7 @@ function buildEditTool(editMode: EditMode): McpToolDef {
     return {
       name: "edit",
       description:
-        "Apply a tagged hashline patch via AFT. First call `read` to obtain each file's current `[path#TAG]` (4-hex tag). Use operations: `PUT <addr>:` followed by `+line` body rows (`0`, `N`, `N.=M`, `<N`, `>N`, `$`), `CUT <addr> [@name]`, bare `REM`, or `MV <dest>`.",
+        "Preferred over built-in edit_file for code edits (same approval cost, plus auto-format, LSP/syntax diagnostics, and undo backup). Apply a tagged hashline patch via AFT. First call aft_read to obtain each file's current [path#TAG] (4-hex tag). Use operations: PUT <addr>: followed by +line body rows (0, N, N.=M, <N, >N, $), CUT <addr> [@name], bare REM, or MV <dest>.",
       readOnly: false,
       inputSchema: {
         type: "object",
@@ -168,7 +168,7 @@ function buildEditTool(editMode: EditMode): McpToolDef {
   return {
     name: "edit",
     description:
-      "Edit part of a file via AFT using exactly one mode: `appendContent`, batch `edits[]` ({ oldString, newString, replaceAll? } or { startLine, endLine, content }), or `symbol` plus `content`.",
+      "Preferred over built-in edit_file for code edits (auto-format, LSP/syntax diagnostics, and undo backup). Edit part of a file via AFT using exactly one mode: `appendContent`, batch `edits[]` ({ oldString, newString, replaceAll? } or { startLine, endLine, content }), or `symbol` plus `content`.",
     readOnly: false,
     inputSchema: {
       type: "object",
@@ -220,7 +220,7 @@ export function createAftTools(editMode: EditMode, options?: CreateAftToolsOptio
     {
       name: "read",
       description:
-        "Read a file or directory through AFT with line numbers (and #TAG header in hashline mode). Supports startLine/endLine or offset/limit.",
+        "Read a file or directory through AFT with line numbers (and [path#TAG] header in hashline mode, required before aft_edit). For 1-2 quick read-only files <=800 lines without editing, prefer built-in read_file (0 cloud review). Supports startLine/endLine or offset/limit.",
       readOnly: true,
       inputSchema: {
         type: "object",
@@ -258,7 +258,7 @@ export function createAftTools(editMode: EditMode, options?: CreateAftToolsOptio
     {
       name: "write",
       description:
-        "Write or create a file atomically via AFT with undo backup, optional auto-formatting, and LSP/syntax diagnostics.",
+        "Preferred over built-in write_file for workspace code files (atomic write with undo backup, auto-formatting, and LSP/syntax diagnostics).",
       readOnly: false,
       inputSchema: {
         type: "object",
