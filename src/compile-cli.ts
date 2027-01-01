@@ -1,10 +1,13 @@
 /**
  * Pi-Bolt-style AOT compiler CLI for agy-fast-mode hub and external JS/TS MCP providers.
- * Uses an isolated copy of an AOT-capable bun binary (--compile --aot --no-compile-runtime).
+ * Uses a content-addressed isolated copy of an AOT-capable bun binary
+ * (--compile --aot --no-compile-runtime).
  */
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import {
   chmodSync,
+  constants as fsConstants,
   copyFileSync,
   existsSync,
   mkdirSync,
@@ -19,6 +22,9 @@ import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import {
+  hashSourceGraph,
+  isExecutableFile,
+  isRegularFile,
   readCompileManifest,
   resolveCacheDir,
   resolveCompileManifestPath,
@@ -53,6 +59,10 @@ export interface RuntimeProbe {
   version: string;
 }
 
+interface IsolatedRuntime extends RuntimeProbe {
+  hash: string;
+}
+
 interface ProvidersConfigFile {
   providers?: Array<{
     name?: string;
@@ -64,15 +74,14 @@ interface ProvidersConfigFile {
   }>;
 }
 
-function timestamp(): string {
-  const d = new Date();
-  const pad = (n: number) => String(n).padStart(2, "0");
-  return `${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}-${pad(d.getHours())}${pad(d.getMinutes())}${pad(d.getSeconds())}`;
-}
-
 function sanitizeName(name: string): string {
   const cleaned = name.replace(/[^A-Za-z0-9._-]/g, "_");
   return cleaned.length > 0 ? cleaned : "target";
+}
+
+function targetAotFilename(name: string): string {
+  const hash12 = createHash("sha256").update(name).digest("hex").slice(0, 12);
+  return `${sanitizeName(name)}-${hash12}.aot`;
 }
 
 function atomicWriteText(dest: string, content: string): void {
@@ -86,18 +95,21 @@ function atomicWriteJson(dest: string, obj: unknown): void {
   atomicWriteText(dest, `${JSON.stringify(obj, null, 2)}\n`);
 }
 
-function parseListOpt(raw?: string): string[] {
-  if (!raw) return [];
-  return raw
+function parseListOpt(raw: string, flag: string): string[] {
+  const items = raw
     .split(",")
     .map((s) => s.trim())
     .filter(Boolean);
+  if (items.length === 0) {
+    throw new Error(`Option ${flag} requires at least one comma-separated target name.`);
+  }
+  return items;
 }
 
-function hasDynamicImportOrCreateRequire(entryPath: string): boolean {
+function needsAllowCodeFromDisk(entryPath: string): boolean {
   try {
     const source = readFileSync(entryPath, "utf8");
-    return /\bimport\s*\(|\bcreateRequire\s*\(/.test(source);
+    return /\bimport\s*\(|\bcreateRequire\s*\(|\brequire\s*\(|\bnew\s+Worker\s*\(/.test(source);
   } catch {
     return false;
   }
@@ -109,7 +121,7 @@ export function discoverTargets(targetDir: string): DiscoveryResult {
   const skipped: SkippedTarget[] = [];
 
   const hubEntry = path.join(resolvedRoot, "dist", "mcp-server.mjs");
-  if (existsSync(hubEntry) && statSync(hubEntry).isFile()) {
+  if (isRegularFile(hubEntry)) {
     targets.push({
       name: "hub",
       kind: "hub",
@@ -120,6 +132,7 @@ export function discoverTargets(targetDir: string): DiscoveryResult {
     skipped.push({ name: "hub", reason: "dist/mcp-server.mjs not found" });
   }
 
+  const seenProviderNames = new Set<string>();
   const providersPath = path.join(resolvedRoot, "providers.json");
   if (existsSync(providersPath)) {
     try {
@@ -139,16 +152,21 @@ export function discoverTargets(targetDir: string): DiscoveryResult {
             skipped.push({ name: p.name, reason: "reserved_name" });
             continue;
           }
+          if (seenProviderNames.has(p.name)) {
+            skipped.push({ name: p.name, reason: "duplicate_name" });
+            continue;
+          }
           const resolved = resolveExternalJsEntry(p.command, Array.isArray(p.args) ? p.args : [], p.cwd);
           if (!resolved) {
             skipped.push({ name: p.name, reason: "non_js_or_inline" });
             continue;
           }
+          seenProviderNames.add(p.name);
           targets.push({
             name: p.name,
             kind: "provider",
             entryPath: resolved.entryPath,
-            allowCodeFromDisk: hasDynamicImportOrCreateRequire(resolved.entryPath),
+            allowCodeFromDisk: needsAllowCodeFromDisk(resolved.entryPath),
           });
         }
       }
@@ -163,13 +181,35 @@ export function discoverTargets(targetDir: string): DiscoveryResult {
   return { targets, skipped };
 }
 
-export function probeAotBun(candidate: string): RuntimeProbe | null {
+function resolveExecutablePath(candidate: string): string | null {
   if (!candidate) return null;
+  if (candidate.includes("/") || candidate.includes("\\")) {
+    const abs = path.resolve(candidate);
+    return isExecutableFile(abs) ? abs : null;
+  }
   try {
-    if (path.isAbsolute(candidate) && (!existsSync(candidate) || !statSync(candidate).isFile())) {
-      return null;
-    }
-    const help = execFileSync(candidate, ["build", "--help"], {
+    const out = execFileSync(process.platform === "win32" ? "where" : "which", [candidate], {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+      timeout: 5_000,
+    });
+    const first = out
+      .split(/\r?\n/)
+      .map((s) => s.trim())
+      .find(Boolean);
+    if (!first) return null;
+    const abs = path.resolve(first);
+    return isExecutableFile(abs) ? abs : null;
+  } catch {
+    return null;
+  }
+}
+
+export function probeAotBun(candidate: string): RuntimeProbe | null {
+  const absPath = resolveExecutablePath(candidate);
+  if (!absPath) return null;
+  try {
+    const help = execFileSync(absPath, ["build", "--help"], {
       encoding: "utf8",
       stdio: ["ignore", "pipe", "pipe"],
       timeout: 10_000,
@@ -177,18 +217,18 @@ export function probeAotBun(candidate: string): RuntimeProbe | null {
     if (!help.includes("--aot") || !help.includes("--no-compile-runtime")) {
       return null;
     }
-    const version = execFileSync(candidate, ["--version"], {
+    const version = execFileSync(absPath, ["--version"], {
       encoding: "utf8",
       stdio: ["ignore", "pipe", "pipe"],
       timeout: 10_000,
     }).trim();
-    return { path: candidate, version };
+    return { path: absPath, version };
   } catch {
     return null;
   }
 }
 
-function findPiBoltCachedRuntimes(): string[] {
+export function findPiBoltCachedRuntimes(): string[] {
   const cacheRoot = path.join(os.homedir(), ".pi-bolt", "cache");
   if (!existsSync(cacheRoot)) return [];
   const found: Array<{ file: string; mtimeMs: number }> = [];
@@ -221,41 +261,43 @@ function findPiBoltCachedRuntimes(): string[] {
   return found.map((x) => x.file);
 }
 
-function findBunOnPath(): string | null {
+function findIsolatedCachedRuntimes(runtimeDir: string): string[] {
+  if (!existsSync(runtimeDir)) return [];
+  const found: Array<{ file: string; mtimeMs: number }> = [];
   try {
-    const out = execFileSync(process.platform === "win32" ? "where" : "which", ["bun"], {
-      encoding: "utf8",
-      stdio: ["ignore", "pipe", "ignore"],
-      timeout: 5_000,
-    });
-    const first = out
-      .split(/\r?\n/)
-      .map((s) => s.trim())
-      .find(Boolean);
-    return first || null;
+    for (const ent of readdirSync(runtimeDir, { withFileTypes: true })) {
+      if (!ent.isFile() || !ent.name.startsWith("bun-aot")) continue;
+      const full = path.join(runtimeDir, ent.name);
+      try {
+        found.push({ file: full, mtimeMs: statSync(full).mtimeMs });
+      } catch {
+        /* ignore */
+      }
+    }
   } catch {
-    return null;
+    return [];
   }
+  found.sort((a, b) => b.mtimeMs - a.mtimeMs);
+  return found.map((x) => x.file);
 }
 
-function ensureAotRuntime(cacheDir: string, explicitRuntime?: string): RuntimeProbe {
-  const isolatedPath = path.join(cacheDir, "runtime", process.platform === "win32" ? "bun-aot.exe" : "bun-aot");
+function ensureAotRuntime(cacheDir: string, explicitRuntime?: string): IsolatedRuntime {
+  const runtimeDir = path.join(cacheDir, "runtime");
   const candidates: string[] = [];
   if (explicitRuntime?.trim()) candidates.push(explicitRuntime.trim());
   const envBun = (process.env.AGY_FAST_AOT_BUN ?? "").trim();
   if (envBun) candidates.push(envBun);
-  candidates.push(isolatedPath);
+  candidates.push(...findIsolatedCachedRuntimes(runtimeDir));
   candidates.push(...findPiBoltCachedRuntimes());
-  const pathBun = findBunOnPath();
-  if (pathBun) candidates.push(pathBun);
+  candidates.push("bun");
 
   const seen = new Set<string>();
   let matched: RuntimeProbe | null = null;
   for (const cand of candidates) {
-    const key = path.isAbsolute(cand) ? path.resolve(cand) : cand;
-    if (seen.has(key)) continue;
-    seen.add(key);
-    const probe = probeAotBun(cand);
+    const resolved = resolveExecutablePath(cand);
+    if (!resolved || seen.has(resolved)) continue;
+    seen.add(resolved);
+    const probe = probeAotBun(resolved);
     if (probe) {
       matched = probe;
       break;
@@ -268,22 +310,27 @@ function ensureAotRuntime(cacheDir: string, explicitRuntime?: string): RuntimePr
     );
   }
 
-  const matchedResolved = path.isAbsolute(matched.path) ? path.resolve(matched.path) : matched.path;
-  if (matchedResolved === path.resolve(isolatedPath)) {
-    return { path: isolatedPath, version: matched.version };
+  const hash = sha256File(matched.path);
+  if (!hash) {
+    throw new Error(`Failed to hash AOT runtime binary: ${matched.path}`);
   }
 
-  const srcHash = sha256File(matchedResolved);
-  const dstHash = existsSync(isolatedPath) ? sha256File(isolatedPath) : null;
-  if (!srcHash || srcHash !== dstHash) {
-    mkdirSync(path.dirname(isolatedPath), { recursive: true });
+  const ext = process.platform === "win32" ? ".exe" : "";
+  const isolatedPath = path.join(runtimeDir, `bun-aot-${hash.slice(0, 12)}${ext}`);
+  if (path.resolve(matched.path) === path.resolve(isolatedPath)) {
+    return { path: isolatedPath, version: matched.version, hash };
+  }
+
+  const dstHash = isExecutableFile(isolatedPath) ? sha256File(isolatedPath) : null;
+  if (dstHash !== hash) {
+    mkdirSync(runtimeDir, { recursive: true });
     const tmp = `${isolatedPath}.tmp-${process.pid}`;
-    copyFileSync(matchedResolved, tmp);
+    copyFileSync(matched.path, tmp);
     chmodSync(tmp, 0o755);
     renameSync(tmp, isolatedPath);
   }
 
-  return { path: isolatedPath, version: matched.version };
+  return { path: isolatedPath, version: matched.version, hash };
 }
 
 function syncHubEnv(cacheDir: string, manifest: CompileManifest): boolean {
@@ -293,8 +340,9 @@ function syncHubEnv(cacheDir: string, manifest: CompileManifest): boolean {
     manifest.enabled &&
     hub &&
     !manifest.excluded.includes("hub") &&
-    existsSync(manifest.runtimePath) &&
-    existsSync(hub.aotPath)
+    hub.runtimeHash === manifest.runtimeHash &&
+    isExecutableFile(manifest.runtimePath) &&
+    isRegularFile(hub.aotPath)
   ) {
     const content = [
       `AOT_RUNTIME=${manifest.runtimePath}`,
@@ -318,24 +366,31 @@ function computeTargetStatus(
   if (!manifest) return "not_compiled";
   if (manifest.excluded.includes(target.name)) return "excluded";
   if (!manifest.enabled) return "disabled";
-  const entry = manifest.targets[target.name];
+  const entry = Object.hasOwn(manifest.targets, target.name) ? manifest.targets[target.name] : undefined;
   if (!entry) return "not_compiled";
-  if (!existsSync(manifest.runtimePath) || !existsSync(entry.aotPath)) return "missing";
+  if (entry.runtimeHash !== manifest.runtimeHash) return "stale";
+  if (!isExecutableFile(manifest.runtimePath) || !isRegularFile(entry.aotPath)) return "missing";
   if (path.resolve(entry.entryPath) !== path.resolve(target.entryPath)) return "stale";
-  const curHash = sha256File(target.entryPath);
+  const curHash = hashSourceGraph(target.entryPath);
   if (!curHash || curHash !== entry.sourceHash) return "stale";
   return "fresh";
 }
 
 function compileOneTarget(
-  runtimePath: string,
+  runtime: IsolatedRuntime,
   cacheDir: string,
   target: DiscoveredTarget,
 ): CompiledTargetEntry {
   const outDir = path.join(cacheDir, "aot");
   mkdirSync(outDir, { recursive: true });
-  const outPath = path.join(outDir, `${sanitizeName(target.name)}.aot`);
+  const outPath = path.join(outDir, targetAotFilename(target.name));
   const tmpOut = `${outPath}.tmp-${process.pid}`;
+
+  const beforeHash = hashSourceGraph(target.entryPath);
+  if (!beforeHash) {
+    throw new Error(`Failed to hash source before compile: ${target.entryPath}`);
+  }
+
   const args = [
     "build",
     target.entryPath,
@@ -350,66 +405,119 @@ function compileOneTarget(
   ];
   const t0 = performance.now();
   try {
-    execFileSync(runtimePath, args, {
+    execFileSync(runtime.path, args, {
       encoding: "utf8",
       stdio: ["ignore", "pipe", "pipe"],
       timeout: 180_000,
     });
+    const afterHash = hashSourceGraph(target.entryPath);
+    if (!afterHash || afterHash !== beforeHash) {
+      throw new Error(`Source changed during compilation (TOCTOU): ${target.entryPath}`);
+    }
     renameSync(tmpOut, outPath);
+    const buildMs = Math.round(performance.now() - t0);
+    const sizeBytes = statSync(outPath).size;
+    return {
+      entryPath: target.entryPath,
+      sourceHash: afterHash,
+      aotPath: outPath,
+      runtimeHash: runtime.hash,
+      allowCodeFromDisk: target.allowCodeFromDisk,
+      compiledAt: new Date().toISOString(),
+      sizeBytes,
+      buildMs,
+    };
   } catch (err) {
     rmSync(tmpOut, { force: true });
     throw err;
   }
-  const buildMs = Math.round(performance.now() - t0);
-  const sourceHash = sha256File(target.entryPath);
-  if (!sourceHash) {
-    throw new Error(`Failed to hash source file: ${target.entryPath}`);
-  }
-  const sizeBytes = statSync(outPath).size;
-  return {
-    entryPath: target.entryPath,
-    sourceHash,
-    aotPath: outPath,
-    allowCodeFromDisk: target.allowCodeFromDisk,
-    compiledAt: new Date().toISOString(),
-    sizeBytes,
-    buildMs,
-  };
 }
 
-function wireMcpConfig(targetDir: string): { mcpConfigPath: string; backupPath: string } {
+interface ParsedMcpConfig {
+  mcpServers?: Record<string, Record<string, unknown>>;
+  [key: string]: unknown;
+}
+
+function validateWireMcpConfig(targetDir: string): { mcpConfigPath: string; parsed: ParsedMcpConfig } {
   if (process.platform === "win32") {
     throw new Error("--wire-mcp is currently supported on POSIX platforms only (uses /bin/sh dist/run-mcp.sh).");
   }
   const mcpConfigPath = path.join(targetDir, "mcp_config.json");
-  if (!existsSync(mcpConfigPath)) {
+  if (!isRegularFile(mcpConfigPath)) {
     throw new Error(`mcp_config.json not found: ${mcpConfigPath}`);
   }
   const launcherPath = path.join(targetDir, "dist", "run-mcp.sh");
-  if (!existsSync(launcherPath)) {
+  if (!isRegularFile(launcherPath)) {
     throw new Error(`Launcher script not found: ${launcherPath}`);
   }
-  const backupPath = `${mcpConfigPath}.bak-${timestamp()}`;
-  copyFileSync(mcpConfigPath, backupPath);
-  const cfg = JSON.parse(readFileSync(mcpConfigPath, "utf8")) as {
-    mcpServers?: Record<string, Record<string, unknown>>;
-  };
-  if (!cfg.mcpServers || typeof cfg.mcpServers !== "object") {
-    cfg.mcpServers = {};
+  let raw: unknown;
+  try {
+    raw = JSON.parse(readFileSync(mcpConfigPath, "utf8"));
+  } catch (err) {
+    throw new Error(`Invalid JSON in ${mcpConfigPath}: ${err instanceof Error ? err.message : String(err)}`);
+  }
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    throw new Error(`Expected JSON object in ${mcpConfigPath}`);
+  }
+  return { mcpConfigPath, parsed: raw as ParsedMcpConfig };
+}
+
+function isAlreadyWiredFast(fastCfg: Record<string, unknown>): boolean {
+  const args = fastCfg.args;
+  return (
+    fastCfg.command === "/bin/sh" &&
+    Array.isArray(args) &&
+    args.length === 1 &&
+    args[0] === "${PLUGIN_ROOT}/dist/run-mcp.sh"
+  );
+}
+
+function wireMcpConfig(targetDir: string): {
+  mcpConfigPath: string;
+  backupPath: string | null;
+  alreadyWired: boolean;
+} {
+  const { mcpConfigPath, parsed } = validateWireMcpConfig(targetDir);
+  if (!parsed.mcpServers || typeof parsed.mcpServers !== "object" || Array.isArray(parsed.mcpServers)) {
+    parsed.mcpServers = {};
   }
   const existingFast =
-    cfg.mcpServers.fast && typeof cfg.mcpServers.fast === "object" ? cfg.mcpServers.fast : {};
-  cfg.mcpServers.fast = {
+    parsed.mcpServers.fast && typeof parsed.mcpServers.fast === "object" && !Array.isArray(parsed.mcpServers.fast)
+      ? parsed.mcpServers.fast
+      : {};
+
+  if (isAlreadyWiredFast(existingFast)) {
+    return { mcpConfigPath, backupPath: null, alreadyWired: true };
+  }
+
+  const backupPath = `${mcpConfigPath}.bak-before-aot`;
+  let createdBackup: string | null = null;
+  try {
+    copyFileSync(mcpConfigPath, backupPath, fsConstants.COPYFILE_EXCL);
+    createdBackup = backupPath;
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== "EEXIST") {
+      throw err;
+    }
+    createdBackup = backupPath;
+  }
+
+  parsed.mcpServers.fast = {
     ...existingFast,
     command: "/bin/sh",
     args: ["${PLUGIN_ROOT}/dist/run-mcp.sh"],
   };
-  atomicWriteJson(mcpConfigPath, cfg);
-  return { mcpConfigPath, backupPath };
+  atomicWriteJson(mcpConfigPath, parsed);
+  return { mcpConfigPath, backupPath: createdBackup, alreadyWired: false };
 }
 
 function formatHelp(): string {
   return `Usage: agy-fast-mode compile [options]
+
+Note: compiling alone accelerates external providers via ToolRegistry.
+      To accelerate the hub process itself, pass --wire-mcp once.
+      When compiling a non-default --target, pass a separate --cache-dir
+      to avoid overwriting the default production manifest.
 
 Options:
   --target DIR       Plugin directory containing dist/mcp-server.mjs and providers.json
@@ -418,12 +526,12 @@ Options:
   --runtime PATH     Explicit path to an AOT-capable bun binary
   --list             List discovered compilable/skipped targets and stop
   --status           Show compile.json state and per-target hash status
-  --only a,b         Compile only the named targets (keeps other compiled entries)
+  --only a,b         Compile only the named targets (keeps compatible compiled entries)
   --exclude a,b      Persist exclusions and remove their compiled entries
   --include a,b      Remove names from persisted exclusions
   --no-exclude       Clear persisted exclusions
   --off              Disable AOT (enabled=false) and remove hub.env
-  --wire-mcp         Back up mcp_config.json and switch mcpServers.fast to /bin/sh dist/run-mcp.sh
+  --wire-mcp         Back up mcp_config.json (once) and switch mcpServers.fast to /bin/sh dist/run-mcp.sh
   -h, --help         Show this help
 `;
 }
@@ -444,15 +552,94 @@ export interface CompileCliOptions {
 }
 
 export function parseCompileArgs(argv: string[]): CompileCliOptions {
-  const getOpt = (flag: string): string | undefined => {
-    const idx = argv.indexOf(flag);
-    if (idx === -1 || idx + 1 >= argv.length) return undefined;
-    return argv[idx + 1];
-  };
-  const hasFlag = (flag: string): boolean => argv.includes(flag);
+  let explicitTarget: string | undefined;
+  let explicitCacheDir: string | undefined;
+  let runtime: string | undefined;
+  let isProd = false;
+  let list = false;
+  let status = false;
+  let only: string[] = [];
+  let exclude: string[] = [];
+  let include: string[] = [];
+  let noExclude = false;
+  let off = false;
+  let wireMcp = false;
+  let help = false;
 
-  const explicitTarget = getOpt("--target");
-  const isProd = hasFlag("--prod");
+  const takeValue = (flag: string, idx: number): string => {
+    const val = argv[idx + 1];
+    if (val === undefined || val.length === 0 || val.startsWith("-")) {
+      throw new Error(`Option ${flag} requires a value.`);
+    }
+    return val;
+  };
+
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    switch (arg) {
+      case "--target":
+        explicitTarget = takeValue(arg, i++);
+        break;
+      case "--cache-dir":
+        explicitCacheDir = takeValue(arg, i++);
+        break;
+      case "--runtime":
+        runtime = takeValue(arg, i++);
+        break;
+      case "--only":
+        only = parseListOpt(takeValue(arg, i++), arg);
+        break;
+      case "--exclude":
+        exclude = parseListOpt(takeValue(arg, i++), arg);
+        break;
+      case "--include":
+        include = parseListOpt(takeValue(arg, i++), arg);
+        break;
+      case "--prod":
+        isProd = true;
+        break;
+      case "--list":
+        list = true;
+        break;
+      case "--status":
+        status = true;
+        break;
+      case "--no-exclude":
+        noExclude = true;
+        break;
+      case "--off":
+        off = true;
+        break;
+      case "--wire-mcp":
+        wireMcp = true;
+        break;
+      case "-h":
+      case "--help":
+        help = true;
+        break;
+      default:
+        throw new Error(`Unknown argument: ${arg}`);
+    }
+  }
+
+  if (explicitTarget !== undefined && isProd) {
+    throw new Error("Options --target and --prod cannot be used together.");
+  }
+
+  const modeCount = (list ? 1 : 0) + (status ? 1 : 0) + (off ? 1 : 0);
+  if (modeCount > 1) {
+    throw new Error("Options --list, --status, and --off are mutually exclusive.");
+  }
+
+  const hasBuildFlags =
+    only.length > 0 || exclude.length > 0 || include.length > 0 || noExclude || wireMcp;
+  if ((list || status) && hasBuildFlags) {
+    throw new Error("Options --list and --status cannot be combined with compile or --wire-mcp flags.");
+  }
+  if (off && (hasBuildFlags || runtime !== undefined)) {
+    throw new Error("Option --off cannot be combined with compile, --runtime, or --wire-mcp flags.");
+  }
+
   const targetDir = explicitTarget
     ? path.resolve(explicitTarget)
     : isProd
@@ -461,17 +648,17 @@ export function parseCompileArgs(argv: string[]): CompileCliOptions {
 
   return {
     targetDir,
-    cacheDir: path.resolve(getOpt("--cache-dir") || resolveCacheDir()),
-    runtime: getOpt("--runtime"),
-    list: hasFlag("--list"),
-    status: hasFlag("--status"),
-    only: parseListOpt(getOpt("--only")),
-    exclude: parseListOpt(getOpt("--exclude")),
-    include: parseListOpt(getOpt("--include")),
-    noExclude: hasFlag("--no-exclude"),
-    off: hasFlag("--off"),
-    wireMcp: hasFlag("--wire-mcp"),
-    help: hasFlag("--help") || hasFlag("-h"),
+    cacheDir: path.resolve(explicitCacheDir || resolveCacheDir()),
+    runtime,
+    list,
+    status,
+    only,
+    exclude,
+    include,
+    noExclude,
+    off,
+    wireMcp,
+    help,
   };
 }
 
@@ -510,13 +697,14 @@ export function runCompileCli(argv: string[]): { exitCode: number; output: Recor
         enabled: existing?.enabled ?? false,
         runtimePath: existing?.runtimePath ?? null,
         runtimeVersion: existing?.runtimeVersion ?? null,
+        runtimeHash: existing?.runtimeHash ?? null,
         excluded: existing?.excluded ?? [],
         targets: discovery.targets.map((t) => ({
           name: t.name,
           kind: t.kind,
           entryPath: t.entryPath,
           status: computeTargetStatus(t, existing),
-          entry: existing?.targets[t.name] ?? null,
+          entry: Object.hasOwn(existing?.targets ?? {}, t.name) ? (existing?.targets[t.name] ?? null) : null,
         })),
         skipped: discovery.skipped,
       },
@@ -529,6 +717,7 @@ export function runCompileCli(argv: string[]): { exitCode: number; output: Recor
       enabled: false,
       runtimePath: existing?.runtimePath ?? "",
       runtimeVersion: existing?.runtimeVersion ?? "",
+      runtimeHash: existing?.runtimeHash ?? "",
       excluded: existing?.excluded ?? [],
       targets: existing?.targets ?? {},
     };
@@ -545,11 +734,99 @@ export function runCompileCli(argv: string[]): { exitCode: number; output: Recor
     };
   }
 
+  // Validate --wire-mcp BEFORE compiling or writing manifest/hub.env (P2-1).
+  if (opts.wireMcp) {
+    validateWireMcpConfig(opts.targetDir);
+  }
+
   const excludedSet = new Set<string>(opts.noExclude ? [] : (existing?.excluded ?? []));
   for (const name of opts.exclude) excludedSet.add(name);
   for (const name of opts.include) excludedSet.delete(name);
 
-  const nextTargets: Record<string, CompiledTargetEntry> = { ...(existing?.targets ?? {}) };
+  // Validate --only names BEFORE touching manifest or hub.env (P2-3).
+  const discoveredByName = new Map(discovery.targets.map((t) => [t.name, t]));
+  const onlySet = opts.only.length > 0 ? new Set(opts.only) : null;
+  if (onlySet) {
+    const invalid = [...onlySet].filter((name) => !discoveredByName.has(name) || excludedSet.has(name));
+    if (invalid.length > 0) {
+      return {
+        exitCode: 1,
+        output: {
+          error: `Requested --only target(s) not available or excluded: ${invalid.join(", ")}`,
+          unknownOrExcluded: invalid,
+        },
+      };
+    }
+  }
+
+  const selected = discovery.targets.filter((t) => {
+    if (excludedSet.has(t.name)) return false;
+    if (onlySet && !onlySet.has(t.name)) return false;
+    return true;
+  });
+
+  if (selected.length === 0) {
+    const exclusionsChanged = opts.exclude.length > 0 || opts.include.length > 0 || opts.noExclude;
+    if (exclusionsChanged && existing) {
+      const prunedTargets = { ...existing.targets };
+      for (const name of opts.exclude) {
+        const removed = prunedTargets[name];
+        if (removed?.aotPath && existsSync(removed.aotPath)) {
+          rmSync(removed.aotPath, { force: true });
+        }
+        delete prunedTargets[name];
+      }
+      const next: CompileManifest = {
+        ...existing,
+        excluded: [...excludedSet].sort(),
+        targets: prunedTargets,
+      };
+      atomicWriteJson(manifestPath, next);
+      const hubEnvActive = syncHubEnv(opts.cacheDir, next);
+      return {
+        exitCode: 0,
+        output: {
+          targetDir: opts.targetDir,
+          cacheDir: opts.cacheDir,
+          manifestPath,
+          enabled: next.enabled,
+          hubEnvActive,
+          excluded: next.excluded,
+          compiled: [],
+          failed: [],
+          skipped: discovery.skipped,
+          mcpWire: null,
+        },
+      };
+    }
+    return {
+      exitCode: onlySet ? 1 : 0,
+      output: {
+        targetDir: opts.targetDir,
+        cacheDir: opts.cacheDir,
+        manifestPath,
+        enabled: existing?.enabled ?? false,
+        hubEnvActive: existsSync(resolveHubEnvPath(opts.cacheDir)),
+        excluded: [...excludedSet].sort(),
+        compiled: [],
+        failed: [],
+        skipped: discovery.skipped,
+        mcpWire: null,
+      },
+    };
+  }
+
+  const runtime = ensureAotRuntime(opts.cacheDir, opts.runtime);
+
+  // Inherit only targets built by the SAME runtime hash (P1-1).
+  const nextTargets: Record<string, CompiledTargetEntry> = {};
+  if (existing) {
+    for (const [name, entry] of Object.entries(existing.targets)) {
+      if (entry.runtimeHash === runtime.hash) {
+        nextTargets[name] = entry;
+      }
+    }
+  }
   for (const name of opts.exclude) {
     const removed = nextTargets[name];
     if (removed?.aotPath && existsSync(removed.aotPath)) {
@@ -558,20 +835,12 @@ export function runCompileCli(argv: string[]): { exitCode: number; output: Recor
     delete nextTargets[name];
   }
 
-  const runtime = ensureAotRuntime(opts.cacheDir, opts.runtime);
-  const onlySet = opts.only.length > 0 ? new Set(opts.only) : null;
-  const selected = discovery.targets.filter((t) => {
-    if (excludedSet.has(t.name)) return false;
-    if (onlySet && !onlySet.has(t.name)) return false;
-    return true;
-  });
-
   const compiled: Array<{ name: string; aotPath: string; sizeBytes: number; buildMs: number; allowCodeFromDisk: boolean }> = [];
   const failed: Array<{ name: string; error: string }> = [];
 
   for (const target of selected) {
     try {
-      const entry = compileOneTarget(runtime.path, opts.cacheDir, target);
+      const entry = compileOneTarget(runtime, opts.cacheDir, target);
       nextTargets[target.name] = entry;
       compiled.push({
         name: target.name,
@@ -590,16 +859,17 @@ export function runCompileCli(argv: string[]): { exitCode: number; output: Recor
 
   const manifest: CompileManifest = {
     version: 1,
-    enabled: true,
+    enabled: compiled.length > 0 || Object.keys(nextTargets).length > 0 ? true : (existing?.enabled ?? false),
     runtimePath: runtime.path,
     runtimeVersion: runtime.version,
+    runtimeHash: runtime.hash,
     excluded: [...excludedSet].sort(),
     targets: nextTargets,
   };
   atomicWriteJson(manifestPath, manifest);
   const hubEnvActive = syncHubEnv(opts.cacheDir, manifest);
 
-  let mcpWire: { mcpConfigPath: string; backupPath: string } | null = null;
+  let mcpWire: { mcpConfigPath: string; backupPath: string | null; alreadyWired: boolean } | null = null;
   if (opts.wireMcp) {
     mcpWire = wireMcpConfig(opts.targetDir);
   }
@@ -616,6 +886,7 @@ export function runCompileCli(argv: string[]): { exitCode: number; output: Recor
       manifestPath,
       runtimePath: runtime.path,
       runtimeVersion: runtime.version,
+      runtimeHash: runtime.hash,
       enabled: manifest.enabled,
       hubEnvActive,
       excluded: manifest.excluded,

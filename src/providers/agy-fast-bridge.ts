@@ -28,6 +28,16 @@ export function resolveAgyFastServerPath(): string {
   return path.join(geminiHome, "config", "plugins", "agy-fast", "dist", "mcp-server.mjs");
 }
 
+export function resolveBridgeNodeCommand(
+  execPath: string = process.execPath,
+  env: NodeJS.ProcessEnv = process.env,
+): string {
+  const override = (env.AGY_FAST_NODE_BIN ?? "").trim();
+  if (override) return override;
+  const runner = path.basename(execPath).toLowerCase().replace(/\.exe$/, "");
+  return runner === "node" ? execPath : "node";
+}
+
 export function createAgyFastBridge(): AgyFastBridge {
   const serverPath = resolveAgyFastServerPath();
   const childEnv: NodeJS.ProcessEnv = {};
@@ -46,7 +56,7 @@ export function createAgyFastBridge(): AgyFastBridge {
 
   const client = new StdioMcpClient({
     name: "agy-fast",
-    command: process.execPath,
+    command: resolveBridgeNodeCommand(),
     args: [serverPath],
     env: childEnv,
     callTimeoutMs: 150_000,

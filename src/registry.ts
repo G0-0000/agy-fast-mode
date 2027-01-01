@@ -130,21 +130,39 @@ export class ToolRegistry {
       if (this.includeExternal) {
         for (const cfg of loadExternalProviderConfigs(this.providersPath)) {
           const rawArgs = Array.isArray(cfg.args) ? cfg.args : [];
-          const launch = resolveAcceleratedCommand(cfg.name, cfg.command, rawArgs, {
-            cacheDir: this.cacheDir,
-            cwd: cfg.cwd,
-          });
-          const client = new StdioMcpClient({
-            name: cfg.name,
-            command: launch.command,
-            args: launch.args,
-            env: cfg.env,
-            cwd: cfg.cwd,
-            callTimeoutMs: typeof cfg.callTimeoutMs === "number" && cfg.callTimeoutMs > 0 ? cfg.callTimeoutMs : undefined,
-          });
+          let activeClient: StdioMcpClient | null = null;
           try {
-            const remoteTools = await client.listTools();
-            this.closers.push(() => client.close());
+            const launch = resolveAcceleratedCommand(cfg.name, cfg.command, rawArgs, {
+              cacheDir: this.cacheDir,
+              cwd: cfg.cwd,
+            });
+            const makeClient = (command: string, args: string[]) =>
+              new StdioMcpClient({
+                name: cfg.name,
+                command,
+                args,
+                env: cfg.env,
+                cwd: cfg.cwd,
+                callTimeoutMs:
+                  typeof cfg.callTimeoutMs === "number" && cfg.callTimeoutMs > 0 ? cfg.callTimeoutMs : undefined,
+              });
+
+            activeClient = makeClient(launch.command, launch.args);
+            let remoteTools;
+            try {
+              remoteTools = await activeClient.listTools();
+            } catch (aotErr) {
+              if (!launch.accelerated) throw aotErr;
+              await activeClient.close().catch(() => {});
+              process.stderr.write(
+                `[agy-fast-mode] AOT launch failed for '${cfg.name}', falling back to original command: ${aotErr instanceof Error ? aotErr.message : String(aotErr)}\n`,
+              );
+              activeClient = makeClient(cfg.command, rawArgs);
+              remoteTools = await activeClient.listTools();
+            }
+
+            const boundClient = activeClient;
+            this.closers.push(() => boundClient.close());
             const prefix = cfg.toolPrefix ?? `${cfg.name}_`;
             const defaultExpose: ToolExposeMode = cfg.expose === "eager" ? "eager" : "plan_only";
             const defaultReadOnly = cfg.readOnly === true;
@@ -181,13 +199,13 @@ export class ToolRegistry {
                 expose,
                 readOnly,
                 execute: async (args) => {
-                  const res = await client.callTool(rt.name, args, toolTimeoutMs);
+                  const res = await boundClient.callTool(rt.name, args, toolTimeoutMs);
                   return normalizeMcpToolResult(res);
                 },
               });
             }
           } catch (err) {
-            await client.close().catch(() => {});
+            await activeClient?.close().catch(() => {});
             process.stderr.write(
               `[agy-fast-mode] external provider '${cfg.name}' failed to load: ${err instanceof Error ? err.message : String(err)}\n`,
             );
