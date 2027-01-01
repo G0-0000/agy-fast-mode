@@ -26,8 +26,10 @@
     "node": ">=22.19.0"
   },
   "scripts": {
-    "build": "mkdir -p dist plugins/aft-agy/dist && bun build src/server.ts --target=node --outfile=dist/mcp-server.mjs && bun build plugins/aft-agy/src/server.ts --target=node --outfile=plugins/aft-agy/dist/aft-agy.mjs",
+    "build": "mkdir -p dist plugins/aft-agy/dist && bun build src/server.ts --target=node --outfile=dist/mcp-server.mjs && bun build src/compile-cli.ts --target=node --outfile=dist/compile.mjs && bun build plugins/aft-agy/src/server.ts --target=node --outfile=plugins/aft-agy/dist/aft-agy.mjs",
     "test": "node --test test/*.test.ts",
+    "compile": "node dist/compile.mjs",
+    "compile:prod": "node dist/compile.mjs --prod",
     "install:prod": "node scripts/install.mjs"
   }
 }

@@ -321,7 +321,9 @@ export async function executeRunPlan(
     }
   };
 
-  const pickNextGuarded = (candidates: NormalizedStep[]): { step: NormalizedStep; verdict: string } | null => {
+  const pickNextGuarded = (
+    candidates: NormalizedStep[],
+  ): { step: NormalizedStep; verdict: string } | "deferred" | null => {
     const eligible: Array<{ step: NormalizedStep; verdict: string }> = [];
     let newlySkipped = false;
     for (const cand of candidates) {
@@ -332,10 +334,9 @@ export async function executeRunPlan(
       const prevReceipt = cand.after !== null ? executed.get(cand.after)?.receipt : undefined;
       const verdict = localGuard(cand.guard, prevReceipt);
       if (!verdict.known) {
-        outcome = "deferred";
         stopReason = `guard_unknown on '${cand.id}': ${verdict.reason ?? "unreadable receipt"}`;
         if (newlySkipped) propagateSkipped();
-        return null;
+        return "deferred";
       }
       if (verdict.eligible) {
         eligible.push({ step: cand, verdict: "pass" });
@@ -355,9 +356,8 @@ export async function executeRunPlan(
     }
     if (newlySkipped) propagateSkipped();
     if (eligible.length > 1) {
-      outcome = "deferred";
       stopReason = `ambiguous_branch: multiple guards matched [${eligible.map((e) => e.step.id).join(", ")}]`;
-      return null;
+      return "deferred";
     }
     return eligible.length === 1 ? eligible[0] : null;
   };
@@ -375,7 +375,10 @@ export async function executeRunPlan(
       );
       if (immediate.length > 0) {
         const picked = pickNextGuarded(immediate);
-        if (outcome === "deferred") break;
+        if (picked === "deferred") {
+          outcome = "deferred";
+          break;
+        }
         if (picked) {
           nextStep = picked.step;
           nextGuardVerdict = picked.verdict;
@@ -395,7 +398,10 @@ export async function executeRunPlan(
         );
         if (deferredReady.length > 0) {
           const picked = pickNextGuarded(deferredReady);
-          if (outcome === "deferred") break;
+          if (picked === "deferred") {
+            outcome = "deferred";
+            break;
+          }
           if (picked) {
             nextStep = picked.step;
             nextGuardVerdict = picked.verdict;

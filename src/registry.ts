@@ -4,7 +4,7 @@
  */
 import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { resolveAcceleratedCommand, resolvePluginRoot } from "./aot.ts";
 import { normalizeMcpToolResult } from "./receipt.ts";
 import { sanitizeSchemaForHost } from "./schema.ts";
 import type { ToolExposeMode, ToolSpec } from "./types.ts";
@@ -45,8 +45,7 @@ interface ProvidersFile {
 export function resolveProvidersPath(explicitPath?: string): string {
   const explicit = (explicitPath ?? process.env.AGY_FAST_MODE_PROVIDERS ?? "").trim();
   if (explicit) return explicit;
-  const selfDir = path.dirname(fileURLToPath(import.meta.url));
-  return path.resolve(selfDir, "..", "providers.json");
+  return path.join(resolvePluginRoot(import.meta.url), "providers.json");
 }
 
 function loadExternalProviderConfigs(providersPath?: string): ExternalProviderConfig[] {
@@ -72,11 +71,19 @@ export class ToolRegistry {
   private readonly includeBridge: boolean;
   private readonly includeExternal: boolean;
   private readonly providersPath?: string;
+  private readonly cacheDir?: string;
 
-  constructor(options?: { includeBridge?: boolean; includeExternal?: boolean; includeJev?: boolean; providersPath?: string }) {
+  constructor(options?: {
+    includeBridge?: boolean;
+    includeExternal?: boolean;
+    includeJev?: boolean;
+    providersPath?: string;
+    cacheDir?: string;
+  }) {
     this.includeBridge = options?.includeBridge ?? true;
     this.includeExternal = options?.includeExternal ?? true;
     this.providersPath = options?.providersPath;
+    this.cacheDir = options?.cacheDir;
 
     // Register local built-in plan_only tools immediately.
     this.register(createTerminalTool());
@@ -122,10 +129,15 @@ export class ToolRegistry {
 
       if (this.includeExternal) {
         for (const cfg of loadExternalProviderConfigs(this.providersPath)) {
+          const rawArgs = Array.isArray(cfg.args) ? cfg.args : [];
+          const launch = resolveAcceleratedCommand(cfg.name, cfg.command, rawArgs, {
+            cacheDir: this.cacheDir,
+            cwd: cfg.cwd,
+          });
           const client = new StdioMcpClient({
             name: cfg.name,
-            command: cfg.command,
-            args: Array.isArray(cfg.args) ? cfg.args : [],
+            command: launch.command,
+            args: launch.args,
             env: cfg.env,
             cwd: cfg.cwd,
             callTimeoutMs: typeof cfg.callTimeoutMs === "number" && cfg.callTimeoutMs > 0 ? cfg.callTimeoutMs : undefined,

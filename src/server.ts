@@ -3,9 +3,8 @@
  * Exposes agy-fast's 5 tools (lazily bridged for warm fff index) + run_plan,
  * plus any external provider tools marked expose: "eager" in providers.json.
  */
-import os from "node:os";
-import path from "node:path";
 import readline from "node:readline";
+import { resolveCacheDir } from "./aot.ts";
 import { buildRunPlanSchema, executeRunPlan } from "./planner.ts";
 import { formatForModel } from "./receipt.ts";
 import { ToolRegistry } from "./registry.ts";
@@ -13,18 +12,11 @@ import { ToolRegistry } from "./registry.ts";
 const SERVER_NAME = "agy-fast-mode";
 const SERVER_VERSION = "0.1.0";
 
-function resolveCacheDir(): string {
-  const explicit = (process.env.AGY_FAST_MODE_CACHE_DIR ?? "").trim();
-  if (explicit) return explicit;
-  const geminiHome = (process.env.GEMINI_HOME ?? "").trim() || path.join(os.homedir(), ".gemini");
-  return path.join(geminiHome, "cache", "agy-fast-mode");
-}
-
 const cacheDir = resolveCacheDir();
 const readOnlyMode = process.env.AGY_FAST_MODE_READONLY === "1" || process.env.AGY_FAST_MODE_READONLY === "true";
 const disableBridge =
   process.env.AGY_FAST_MODE_DISABLE_BRIDGE === "1" || process.env.AGY_FAST_MODE_DISABLE_BRIDGE === "true";
-const registry = new ToolRegistry({ includeBridge: !disableBridge });
+const registry = new ToolRegistry({ includeBridge: !disableBridge, cacheDir });
 
 function send(msg: Record<string, unknown>): void {
   process.stdout.write(`${JSON.stringify(msg)}\n`);

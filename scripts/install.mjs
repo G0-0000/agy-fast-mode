@@ -7,7 +7,7 @@
  * - Optionally disables agy-fast and enables agy-fast-mode in <GEMINI_HOME>/config/config.json (--disable-agy-fast)
  */
 import { execFileSync } from "node:child_process";
-import { copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -50,6 +50,7 @@ const targetDir = path.resolve(getOpt("--target") || path.join(geminiHome, "conf
 const noBuild = hasFlag("--no-build");
 const resetConfig = hasFlag("--reset-config");
 const disableAgyFast = hasFlag("--disable-agy-fast");
+const enableAot = hasFlag("--aot");
 const ts = timestamp();
 
 // 1. Build bundle(s) in working repo.
@@ -58,6 +59,10 @@ const aftAgyEntry = path.join(aftAgyDir, "src", "server.ts");
 const aftAgyBundle = path.join(aftAgyDir, "dist", "aft-agy.mjs");
 if (!noBuild) {
   execFileSync("bun", ["build", "src/server.ts", "--target=node", "--outfile=dist/mcp-server.mjs"], {
+    cwd: REPO_ROOT,
+    stdio: "inherit",
+  });
+  execFileSync("bun", ["build", "src/compile-cli.ts", "--target=node", "--outfile=dist/compile.mjs"], {
     cwd: REPO_ROOT,
     stdio: "inherit",
   });
@@ -73,6 +78,10 @@ const distBundle = path.join(REPO_ROOT, "dist", "mcp-server.mjs");
 if (!existsSync(distBundle)) {
   throw new Error(`Built bundle missing: ${distBundle}`);
 }
+const distCompileBundle = path.join(REPO_ROOT, "dist", "compile.mjs");
+if (!existsSync(distCompileBundle)) {
+  throw new Error(`Built compile CLI missing: ${distCompileBundle}`);
+}
 
 // 2. Copy runtime artifacts into production plugin dir.
 mkdirSync(targetDir, { recursive: true });
@@ -81,6 +90,8 @@ const runtimeFiles = [
   ["hooks.json", "hooks.json"],
   ["rules/AGENTS.md", "rules/AGENTS.md"],
   ["dist/mcp-server.mjs", "dist/mcp-server.mjs"],
+  ["dist/compile.mjs", "dist/compile.mjs"],
+  ["scripts/run-mcp.sh", "dist/run-mcp.sh"],
 ];
 if (existsSync(aftAgyBundle)) {
   runtimeFiles.push(["plugins/aft-agy/dist/aft-agy.mjs", "plugins/aft-agy/dist/aft-agy.mjs"]);
@@ -88,7 +99,11 @@ if (existsSync(aftAgyBundle)) {
 
 const updated = [];
 for (const [srcRel, destRel] of runtimeFiles) {
-  atomicCopy(path.join(REPO_ROOT, srcRel), path.join(targetDir, destRel));
+  const destPath = path.join(targetDir, destRel);
+  atomicCopy(path.join(REPO_ROOT, srcRel), destPath);
+  if (destRel === "dist/run-mcp.sh") {
+    chmodSync(destPath, 0o755);
+  }
   updated.push(destRel);
 }
 
@@ -114,7 +129,16 @@ for (const [srcRel, destRel] of configs) {
   initialized.push(destRel);
 }
 
-// 4. Optional cutover in <GEMINI_HOME>/config/config.json.
+// 4. Optional AOT compilation step.
+let aotCompiled = false;
+if (enableAot) {
+  execFileSync(process.execPath, [path.join(targetDir, "dist", "compile.mjs"), "--target", targetDir], {
+    stdio: "inherit",
+  });
+  aotCompiled = true;
+}
+
+// 5. Optional cutover in <GEMINI_HOME>/config/config.json.
 let configCutover = null;
 if (disableAgyFast) {
   const configPath = path.join(geminiHome, "config", "config.json");
@@ -138,6 +162,7 @@ console.log(
       updated,
       initialized,
       preserved,
+      aotCompiled,
       configCutover,
     },
     null,
